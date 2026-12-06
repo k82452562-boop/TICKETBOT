@@ -1,13 +1,12 @@
 {
-  "name": "ticket-bot",
+  "name": "store-transfer-bot",
   "version": "1.0.0",
-  "description": "Discord Ticket Bot",
+  "description": "Discord store and automatic ProBot transfer verification bot",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "discord.js": "^14.14.1",
-    "dotenv": "^16.4.5"
+    "discord.js": "^14.16.3"
   }
 }
