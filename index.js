@@ -3,6 +3,7 @@ const path = require('path');
 const {
     Client,
     GatewayIntentBits,
+    ChannelType,
     EmbedBuilder,
     ActionRowBuilder,
     ButtonBuilder,
@@ -32,7 +33,7 @@ const CONFIG = {
     RECIPIENT_ID: '391638472022163456', // حساب استلام الكريديت
     LOG_CHANNEL_ID: '1543076071195410462', // روم لوق التحويلات (مراقبة بروبوت)
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474', // روم لوق المشتريات المكتملة
-    ADMIN_ROLE_ID: '1545520633939624006', // رتبة الإدارة المسموح لها بأمر -تم
+    TICKET_CATEGORY_ID: '1558418350990696448', // كاتجوري التذاكر للترحيب التلقائي
     PROBOT_ID: '282859044593598464', // آيدي بروبوت الرسمي
     THEME: {
         PRIMARY: '#111214',
@@ -41,14 +42,76 @@ const CONFIG = {
     }
 };
 
+// التصاريح الأربعة المرتبطة بالرتب
+const BUNDLE_PERMIT_IDS = {
+    wraps: '1545694795396161556', // تصريح تجاليد
+    nickel: '1543170454741581874', // تصريح نيكل
+    mod: '1543174913916149790', // تصريح تعديل اكثر
+    plates: '1543174784064553102' // تصريح فك لوح
+};
+
+const SELECTABLE_RANK_PERMITS = [
+    { label: 'تصريح تعديل اكثر', value: 'perm_mod', roleId: BUNDLE_PERMIT_IDS.mod },
+    { label: 'تصريح نيكل', value: 'perm_nickel', roleId: BUNDLE_PERMIT_IDS.nickel },
+    { label: 'تصريح تجاليد', value: 'perm_wraps', roleId: BUNDLE_PERMIT_IDS.wraps },
+    { label: 'تصريح فك لوح', value: 'perm_plates', roleId: BUNDLE_PERMIT_IDS.plates }
+];
+
+const ALL_FOUR_PERMIT_ROLE_IDS = Object.values(BUNDLE_PERMIT_IDS);
+
 // ================= قائمة الرتب والتصاريح =================
 const ITEMS = {
     ranks: [
-        { label: 'زعيم النظيم', value: 'rank_zaeem', roleId: '1550963030542651433', priceText: '300m', amount: 300000000 },
-        { label: 'ملك النظيم', value: 'rank_malik', roleId: '1543165725693186048', priceText: '125m', amount: 125000000 },
-        { label: 'بكج النظيم', value: 'rank_pkg', roleId: '1543168307228577844', priceText: '85m', amount: 85000000 },
-        { label: 'بلاك كينج', value: 'rank_black', roleId: '1543166127264235580', priceText: '50m', amount: 50000000 },
-        { label: 'بلاتنيوم', value: 'rank_plat', roleId: '1545689308692881408', priceText: '25m', amount: 25000000 }
+        {
+            label: 'زعيم النظيم',
+            value: 'rank_zaeem',
+            roleId: '1550963030542651433',
+            priceText: '300m',
+            amount: 300000000,
+            autoPermits: ALL_FOUR_PERMIT_ROLE_IDS,
+            chooseCount: 0,
+            perkSummary: 'تجاليد + نيكل + تعديل اكثر + فك لوح (تلقائي)'
+        },
+        {
+            label: 'ملك النظيم',
+            value: 'rank_malik',
+            roleId: '1543165725693186048',
+            priceText: '125m',
+            amount: 125000000,
+            autoPermits: ALL_FOUR_PERMIT_ROLE_IDS,
+            chooseCount: 0,
+            perkSummary: 'تجاليد + نيكل + تعديل اكثر + فك لوح (تلقائي)'
+        },
+        {
+            label: 'بكج النظيم',
+            value: 'rank_pkg',
+            roleId: '1543168307228577844',
+            priceText: '85m',
+            amount: 85000000,
+            autoPermits: ALL_FOUR_PERMIT_ROLE_IDS,
+            chooseCount: 0,
+            perkSummary: 'تجاليد + نيكل + تعديل اكثر + فك لوح (تلقائي)'
+        },
+        {
+            label: 'بلاك كينج',
+            value: 'rank_black',
+            roleId: '1543166127264235580',
+            priceText: '50m',
+            amount: 50000000,
+            autoPermits: [],
+            chooseCount: 3,
+            perkSummary: 'تختار 3 تصاريح من (تجاليد، نيكل، تعديل اكثر، فك لوح)'
+        },
+        {
+            label: 'بلاتنيوم',
+            value: 'rank_plat',
+            roleId: '1545689308692881408',
+            priceText: '25m',
+            amount: 25000000,
+            autoPermits: [],
+            chooseCount: 2,
+            perkSummary: 'تختار تصريحين (2) من (تجاليد، نيكل، تعديل اكثر، فك لوح)'
+        }
     ],
     permits: [
         { label: 'تصريح تجاليد', value: 'perm_wraps', roleId: '1545694795396161556', priceText: '15m', amount: 15000000 },
@@ -91,21 +154,46 @@ function savePurchases(map) {
 const pendingPurchases = loadPurchases();
 
 // ================= بناء الواجهات الفخمة =================
-function buildMainStoreEmbed(guild) {
+function buildMainStoreEmbed(guild, mentionUserId = null) {
+    const greetingHeader = mentionUserId
+        ? `تفضل <@${mentionUserId}>، وش حاب تطلب اليوم؟`
+        : 'أهلاً بك، اختر القسم المطلوب للبدء بعملية الشراء:';
+
+    const ranksOverview = ITEMS.ranks
+        .map((r) => `• **${r.label}** (\`${r.priceText}\`) — ${r.perkSummary}`)
+        .join('\n');
+
+    const permitsOverview = ITEMS.permits
+        .map((p) => `• **${p.label}** — \`${p.priceText}\``)
+        .join('\n');
+
     return new EmbedBuilder()
         .setColor(CONFIG.THEME.PRIMARY)
         .setAuthor({
             name: guild?.name ? `${guild.name} — المتجر الرسمي` : 'المتجر الرسمي',
             iconURL: guild?.iconURL({ dynamic: true }) || undefined
         })
-        .setTitle('نظام الشراء والتحويل الآلي')
+        .setTitle('مرحباً بك في نظام الشراء والتحويل الآلي')
         .setDescription(
-            'اختر القسم المطلوب للبدء بعملية الشراء:\n' +
-            '────────────────────────────\n' +
-            '• **الرتب الشرائية:** رتب حصرية ومميزات خاصة.\n' +
-            '• **التصاريح:** تصاريح مخصصة ومعدات إضافية.\n' +
-            '────────────────────────────\n' +
-            'سيتم تزويدك بأمر التحويل الجاهز مع الضريبة وتفعيل المنتج تلقائياً فور وصول المبلغ.'
+            `${greetingHeader}\n` +
+            '────────────────────────────'
+        )
+        .addFields(
+            {
+                name: 'الرتب الشرائية والمميزات المرفقة',
+                value: ranksOverview,
+                inline: false
+            },
+            {
+                name: 'التصاريح المستقلة',
+                value: permitsOverview,
+                inline: false
+            },
+            {
+                name: 'طريقة الطلب والتسليم',
+                value: 'اختر القسم من الأزرار بالأسفل، وسيصلك أمر التحويل الجاهز مع الضريبة وتُسلَّم رتبتك وتصاريحك تلقائياً فور وصول التحويل.',
+                inline: false
+            }
         )
         .setFooter({ text: 'نظام التحقق الآلي • التسليم الفوري' })
         .setTimestamp();
@@ -128,10 +216,21 @@ function buildCategoryButtons(userId) {
     );
 }
 
+function getPermitLabelsByIds(roleIds = []) {
+    return roleIds.map((id) => {
+        const found = SELECTABLE_RANK_PERMITS.find((p) => p.roleId === id);
+        return found ? `${found.label} (<@&${id}>)` : `<@&${id}>`;
+    });
+}
+
 // ================= إرسال سجل الشراء في روم اللوق =================
-async function sendPurchaseLog(guild, buyerId, item, ticketChannel, methodText) {
+async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketChannel) {
     const logChannel = await guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
     if (!logChannel) return;
+
+    const permitsDisplay = grantedPermitIds && grantedPermitIds.length > 0
+        ? getPermitLabelsByIds(grantedPermitIds).join('\n')
+        : 'لا يوجد';
 
     const logEmbed = new EmbedBuilder()
         .setColor(CONFIG.THEME.PRIMARY)
@@ -140,12 +239,13 @@ async function sendPurchaseLog(guild, buyerId, item, ticketChannel, methodText) 
             iconURL: guild.iconURL({ dynamic: true }) || undefined
         })
         .setTitle('سجل عملية شراء مكتملة')
-        .setDescription('تم تأكيد الدفع وتسليم المنتج بنجاح.')
+        .setDescription('تم تأكيد التحويل وتسليم المنتج تلقائياً.')
         .addFields(
             { name: 'المشتري', value: `<@${buyerId}>\n\`${buyerId}\``, inline: true },
             { name: 'المنتج / الرتبة', value: `${item.label}\n<@&${item.roleId}>`, inline: true },
             { name: 'السعر', value: `\`${item.priceText}\``, inline: true },
-            { name: 'حالة التسليم', value: `تم التسليم (${methodText})`, inline: true },
+            { name: 'التصاريح المسلّمة', value: permitsDisplay, inline: false },
+            { name: 'حالة التسليم', value: 'تم التسليم تلقائياً', inline: true },
             { name: 'التكت', value: `<#${ticketChannel.id}>\n\`${ticketChannel.name}\` (\`${ticketChannel.id}\`)`, inline: true }
         )
         .setFooter({ text: 'سجل المشتريات المعتمد' })
@@ -154,11 +254,30 @@ async function sendPurchaseLog(guild, buyerId, item, ticketChannel, methodText) 
     await logChannel.send({ embeds: [logEmbed] }).catch(console.error);
 }
 
+// ================= الترحيب التلقائي عند فتح تكت في الكاتجوري =================
+client.on('channelCreate', async (channel) => {
+    if (!channel.guild) return;
+    if (channel.type !== ChannelType.GuildText) return;
+    if (channel.parentId !== CONFIG.TICKET_CATEGORY_ID) return;
+
+    const ownerOverwrite = channel.permissionOverwrites.cache.find(
+        (perm) => perm.type === 1 && perm.allow.has('ViewChannel')
+    );
+    const ownerId = ownerOverwrite ? ownerOverwrite.id : null;
+    const targetUserId = ownerId || 'any';
+
+    await channel.send({
+        content: ownerId ? `<@${ownerId}>` : null,
+        embeds: [buildMainStoreEmbed(channel.guild, ownerId)],
+        components: [buildCategoryButtons(targetUserId)]
+    }).catch(console.error);
+});
+
 client.once('ready', () => {
     console.log(`Logged in as ${client.user.tag}`);
 });
 
-// ================= أوامر الشات (-شراء / -تحويل / -تم / -طلب / -الغاء) =================
+// ================= أوامر الشات ومراقبة التحويل =================
 client.on('messageCreate', async (message) => {
     if (!message.guild) return;
     if (message.author.bot && message.author.id !== CONFIG.PROBOT_ID) return;
@@ -178,19 +297,32 @@ client.on('messageCreate', async (message) => {
                     if (!ticketChannel) continue;
 
                     const member = await message.guild.members.fetch(purchase.buyerId).catch(() => null);
+                    const rolesToAdd = [
+                        purchase.item.roleId,
+                        ...(purchase.selectedPermits || [])
+                    ];
+
                     if (member) {
-                        await member.roles.add(purchase.item.roleId).catch(console.error);
+                        for (const rId of rolesToAdd) {
+                            await member.roles.add(rId).catch(console.error);
+                        }
                     }
 
                     pendingPurchases.delete(channelId);
                     savePurchases(pendingPurchases);
+
+                    const grantedPermits = purchase.selectedPermits || [];
+                    const permitsText = grantedPermits.length > 0
+                        ? `\n**التصاريح المسلّمة:** ${getPermitLabelsByIds(grantedPermits).join('، ')}`
+                        : '';
 
                     const successEmbed = new EmbedBuilder()
                         .setColor(CONFIG.THEME.SUCCESS)
                         .setTitle('تم إتمام الشراء وتسليم المنتج')
                         .setDescription(
                             'تم التحقق من التحويل بنجاح وتفعيل الرتبة مباشرة.\n' +
-                            '────────────────────────────'
+                            '────────────────────────────' +
+                            permitsText
                         )
                         .addFields(
                             { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
@@ -200,8 +332,8 @@ client.on('messageCreate', async (message) => {
                         .setFooter({ text: 'التسليم الآلي مكتمل' })
                         .setTimestamp();
 
-                    await ticketChannel.send({ content: '-تم', embeds: [successEmbed] });
-                    await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, ticketChannel, 'تلقائي');
+                    await ticketChannel.send({ content: `<@${purchase.buyerId}>`, embeds: [successEmbed] });
+                    await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, grantedPermits, ticketChannel);
                     break;
                 }
             }
@@ -216,7 +348,7 @@ client.on('messageCreate', async (message) => {
     // 2. أمر -شراء أو -تحويل
     if (command === 'شراء' || command === 'تحويل') {
         await message.reply({
-            embeds: [buildMainStoreEmbed(message.guild)],
+            embeds: [buildMainStoreEmbed(message.guild, message.author.id)],
             components: [buildCategoryButtons(message.author.id)]
         });
     }
@@ -228,6 +360,10 @@ client.on('messageCreate', async (message) => {
             return message.reply({ content: 'لا يوجد طلب شراء معلق في هذا التكت حالياً.' });
         }
 
+        const permitsInfo = purchase.selectedPermits && purchase.selectedPermits.length > 0
+            ? getPermitLabelsByIds(purchase.selectedPermits).join('، ')
+            : 'لا يوجد';
+
         const statusEmbed = new EmbedBuilder()
             .setColor(CONFIG.THEME.SECONDARY)
             .setTitle('حالة الطلب المعلق الحالي')
@@ -235,9 +371,10 @@ client.on('messageCreate', async (message) => {
                 { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
                 { name: 'المنتج', value: purchase.item.label, inline: true },
                 { name: 'السعر', value: `\`${purchase.item.priceText}\``, inline: true },
+                { name: 'التصاريح المحددة', value: permitsInfo, inline: false },
                 { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true }
             )
-            .setFooter({ text: 'بانتظار التحويل أو تأكيد الإدارة' });
+            .setFooter({ text: 'بانتظار التحويل في روم اللوق' });
 
         await message.reply({ embeds: [statusEmbed] });
     }
@@ -249,9 +386,8 @@ client.on('messageCreate', async (message) => {
             return message.reply({ content: 'لا يوجد طلب شراء معلق لإلغائه في هذا التكت.' });
         }
 
-        const isAdmin = message.member.roles.cache.has(CONFIG.ADMIN_ROLE_ID);
-        if (message.author.id !== purchase.buyerId && !isAdmin) {
-            return message.reply({ content: 'يمكن لصاحب الطلب أو الإدارة فقط إلغاء هذا الطلب.' });
+        if (message.author.id !== purchase.buyerId) {
+            return message.reply({ content: 'هذا الطلب يخص صاحب الشراء فقط.' });
         }
 
         pendingPurchases.delete(message.channel.id);
@@ -259,46 +395,49 @@ client.on('messageCreate', async (message) => {
 
         await message.reply({ content: `تم إلغاء طلب شراء **${purchase.item.label}** بنجاح.` });
     }
-
-    // 5. أمر -تم (يدوي للإدارة في حال الحاجة)
-    if (command === 'تم') {
-        if (!message.member.roles.cache.has(CONFIG.ADMIN_ROLE_ID)) {
-            return message.reply({ content: 'هذا الأمر مخصص لطاقم الإدارة فقط.' });
-        }
-
-        const purchase = pendingPurchases.get(message.channel.id);
-        if (!purchase) {
-            return message.reply({ content: 'لا توجد عملية شراء معلقة في هذه القناة حالياً.' });
-        }
-
-        const member = await message.guild.members.fetch(purchase.buyerId).catch(() => null);
-        if (!member) {
-            return message.reply({ content: 'تعذر العثور على العضو في السيرفر.' });
-        }
-
-        await member.roles.add(purchase.item.roleId)
-            .then(async () => {
-                pendingPurchases.delete(message.channel.id);
-                savePurchases(pendingPurchases);
-
-                const manualEmbed = new EmbedBuilder()
-                    .setColor(CONFIG.THEME.SUCCESS)
-                    .setTitle('تم تأكيد التسليم يدوياً')
-                    .addFields(
-                        { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
-                        { name: 'المنتج', value: `${purchase.item.label} (<@&${purchase.item.roleId}>)`, inline: true },
-                        { name: 'بواسطة الإداري', value: `<@${message.author.id}>`, inline: true }
-                    )
-                    .setTimestamp();
-
-                await message.channel.send({ embeds: [manualEmbed] });
-                await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, message.channel, `يدوي بواسطة <@${message.author.id}>`);
-            })
-            .catch(() => {
-                message.reply('تعذر إعطاء الرتبة، تأكد من أن رتبة البوت أعلى من الرتبة المطلوبة.');
-            });
-    }
 });
+
+// ================= إرسال فاتورة الشراء وأمر التحويل =================
+async function sendTransferInvoice(interaction, item, selectedPermits) {
+    pendingPurchases.set(interaction.channel.id, {
+        buyerId: interaction.user.id,
+        item: item,
+        selectedPermits: selectedPermits
+    });
+    savePurchases(pendingPurchases);
+
+    const permitsLine = selectedPermits.length > 0
+        ? `\n**التصاريح المرفقة:** ${getPermitLabelsByIds(selectedPermits).join('، ')}`
+        : '';
+
+    const infoEmbed = new EmbedBuilder()
+        .setColor(CONFIG.THEME.PRIMARY)
+        .setTitle(`فاتورة شراء — ${item.label}`)
+        .setDescription(
+            'تم تسجيل طلبك بنجاح، اتبع الخطوات التالية لإتمام الشراء:\n' +
+            '────────────────────────────' +
+            permitsLine
+        )
+        .addFields(
+            { name: 'المنتج المختار', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
+            { name: 'السعر المطلوب', value: `\`${item.priceText}\``, inline: true },
+            { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true },
+            {
+                name: 'خطوات التنفيذ',
+                value: '1. انسخ أمر التحويل المرسل في الرسالة التالية.\n2. ألصقه في روم التحويل المحدد.\n3. سيتم تسليم الرتبة والتصاريح تلقائياً فور وصول التحويل.'
+            }
+        )
+        .setFooter({ text: 'سيتم التسليم تلقائياً بعد مطابقة التحويل' })
+        .setTimestamp();
+
+    await interaction.update({
+        content: null,
+        embeds: [infoEmbed],
+        components: []
+    });
+
+    await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`);
+}
 
 // ================= التفاعل مع الأزرار والقوائم =================
 client.on('interactionCreate', async (interaction) => {
@@ -310,8 +449,8 @@ client.on('interactionCreate', async (interaction) => {
         const action = parts[0];
         const authorId = parts[parts.length - 1];
 
-        if (interaction.user.id !== authorId) {
-            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب الأمر فقط.', ephemeral: true });
+        if (authorId !== 'any' && interaction.user.id !== authorId) {
+            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التكت فقط.', ephemeral: true });
         }
 
         if (action === 'cancel' && parts[1] === 'flow') {
@@ -325,8 +464,8 @@ client.on('interactionCreate', async (interaction) => {
         if (action === 'back' && parts[1] === 'main') {
             return interaction.update({
                 content: null,
-                embeds: [buildMainStoreEmbed(interaction.guild)],
-                components: [buildCategoryButtons(authorId)]
+                embeds: [buildMainStoreEmbed(interaction.guild, interaction.user.id)],
+                components: [buildCategoryButtons(interaction.user.id)]
             });
         }
 
@@ -341,13 +480,16 @@ client.on('interactionCreate', async (interaction) => {
                 .setTitle(sectionTitle)
                 .setDescription(
                     selectedList
-                        .map((item, idx) => `**${idx + 1}. ${item.label}** — السعر: \`${item.priceText}\``)
+                        .map((item, idx) => {
+                            const extra = item.perkSummary ? `\n  └ *${item.perkSummary}*` : '';
+                            return `**${idx + 1}. ${item.label}** — السعر: \`${item.priceText}\`${extra}`;
+                        })
                         .join('\n')
                 )
                 .setFooter({ text: 'اختر العنصر من القائمة المنسدلة بالأسفل' });
 
             const selectMenu = new StringSelectMenuBuilder()
-                .setCustomId(`select_${category}_${authorId}`)
+                .setCustomId(`select_${category}_${interaction.user.id}`)
                 .setPlaceholder(placeholderText)
                 .addOptions(
                     selectedList.map(item => ({
@@ -360,7 +502,7 @@ client.on('interactionCreate', async (interaction) => {
             const menuRow = new ActionRowBuilder().addComponents(selectMenu);
             const navRow = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
-                    .setCustomId(`back_main_${authorId}`)
+                    .setCustomId(`back_main_${interaction.user.id}`)
                     .setLabel('رجوع')
                     .setStyle(ButtonStyle.Secondary)
             );
@@ -373,56 +515,80 @@ client.on('interactionCreate', async (interaction) => {
         }
     }
 
-    // 2. اختيار الرتبة أو التصريح من القائمة
+    // 2. القوائم المنسدلة
     if (interaction.isStringSelectMenu()) {
         const parts = interaction.customId.split('_');
         const prefix = parts[0];
         const authorId = parts[parts.length - 1];
 
-        if (prefix !== 'select') return;
-
         if (interaction.user.id !== authorId) {
-            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب الأمر فقط.', ephemeral: true });
+            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التكت فقط.', ephemeral: true });
         }
 
-        const selectedValue = interaction.values[0];
-        const allItems = [...ITEMS.ranks, ...ITEMS.permits];
-        const item = allItems.find(i => i.value === selectedValue);
+        // أ) اختيار رتبة أو تصريح من القائمة الرئيسية للقسم
+        if (prefix === 'select') {
+            const selectedValue = interaction.values[0];
+            const allItems = [...ITEMS.ranks, ...ITEMS.permits];
+            const item = allItems.find(i => i.value === selectedValue);
 
-        if (!item) return;
+            if (!item) return;
 
-        pendingPurchases.set(interaction.channel.id, {
-            buyerId: interaction.user.id,
-            item: item
-        });
-        savePurchases(pendingPurchases);
+            // إذا كانت الرتبة تتطلب اختيار عدد محدد من التصاريح (بلاك كينج = 3، بلاتنيوم = 2)
+            if (item.chooseCount && item.chooseCount > 0) {
+                const pickEmbed = new EmbedBuilder()
+                    .setColor(CONFIG.THEME.SECONDARY)
+                    .setTitle(`اختيار التصاريح — ${item.label}`)
+                    .setDescription(
+                        `اختر **${item.chooseCount}** تصاريح من القائمة بالأسفل ليتم تسليمها لك مع الرتبة:\n` +
+                        '────────────────────────────\n' +
+                        SELECTABLE_RANK_PERMITS.map((p, i) => `• **${i + 1}. ${p.label}**`).join('\n')
+                    )
+                    .setFooter({ text: `المطلوب تحديد ${item.chooseCount} خيارات بالضبط` });
 
-        const infoEmbed = new EmbedBuilder()
-            .setColor(CONFIG.THEME.PRIMARY)
-            .setTitle(`فاتورة شراء — ${item.label}`)
-            .setDescription(
-                'تم تسجيل طلبك بنجاح، اتبع الخطوات التالية لإتمام الشراء:\n' +
-                '────────────────────────────'
-            )
-            .addFields(
-                { name: 'المنتج المختار', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
-                { name: 'السعر المطلوب', value: `\`${item.priceText}\``, inline: true },
-                { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true },
-                {
-                    name: 'خطوات التنفيذ',
-                    value: '1. انسخ أمر التحويل المرسل في الرسالة التالية.\n2. ألصقه في روم التحويل المحدد.\n3. سيتم تسليم الرتبة تلقائياً فور وصول التحويل.'
-                }
-            )
-            .setFooter({ text: 'سيتم التسليم تلقائياً بعد مطابقة التحويل' })
-            .setTimestamp();
+                const permitMenu = new StringSelectMenuBuilder()
+                    .setCustomId(`pickpermits_${item.value}_${authorId}`)
+                    .setPlaceholder(`اختر ${item.chooseCount} تصاريح...`)
+                    .setMinValues(item.chooseCount)
+                    .setMaxValues(item.chooseCount)
+                    .addOptions(
+                        SELECTABLE_RANK_PERMITS.map(p => ({
+                            label: p.label,
+                            value: p.value
+                        }))
+                    );
 
-        await interaction.update({
-            content: null,
-            embeds: [infoEmbed],
-            components: []
-        });
+                const menuRow = new ActionRowBuilder().addComponents(permitMenu);
+                const navRow = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder()
+                        .setCustomId(`cat_ranks_${authorId}`)
+                        .setLabel('رجوع للرتب')
+                        .setStyle(ButtonStyle.Secondary)
+                );
 
-        await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`);
+                return interaction.update({
+                    content: null,
+                    embeds: [pickEmbed],
+                    components: [menuRow, navRow]
+                });
+            }
+
+            // للرتب ذات التصاريح التلقائية الأربع أو التصاريح الفردية
+            const autoPermits = item.autoPermits || [];
+            await sendTransferInvoice(interaction, item, autoPermits);
+        }
+
+        // ب) تأكيد اختيار التصاريح لرتبة بلاك كينج أو بلاتنيوم قبل إرسال أمر التحويل
+        if (prefix === 'pickpermits') {
+            const rankValue = parts[1];
+            const rankItem = ITEMS.ranks.find(r => r.value === rankValue);
+            if (!rankItem) return;
+
+            const chosenPermitRoleIds = interaction.values
+                .map(val => SELECTABLE_RANK_PERMITS.find(p => p.value === val)?.roleId)
+                .filter(Boolean);
+
+            await sendTransferInvoice(interaction, rankItem, chosenPermitRoleIds);
+        }
     }
 });
 
