@@ -366,7 +366,7 @@ client.on('channelCreate', async (channel) => {
 });
 
 client.once('ready', () => {
-    console.log(`Logged in as ${client.user.tag}`);
+    console.log(`Logged in as ${client.user.tag} (PID: ${process.pid})`);
 
     for (const [channelId, purchase] of pendingPurchases.entries()) {
         startInactivityTimer(channelId, purchase.buyerId);
@@ -528,6 +528,8 @@ client.on('messageCreate', async (message) => {
 client.on('interactionCreate', async (interaction) => {
     if (!interaction.guild) return;
 
+    console.log(`[Interaction] ${interaction.customId || interaction.type} by ${interaction.user.id}`);
+
     try {
         if (interaction.isButton()) {
             const parts = interaction.customId.split('_');
@@ -538,23 +540,26 @@ client.on('interactionCreate', async (interaction) => {
                 return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التكت فقط.', ephemeral: true });
             }
 
-            ticketOwners.set(interaction.channel.id, interaction.user.id);
-            startInactivityTimer(interaction.channel.id, interaction.user.id);
-
             if (action === 'cancel' && parts[1] === 'flow') {
-                return interaction.update({
+                await interaction.update({
                     content: 'تم إغلاق قائمة الشراء.',
                     embeds: [],
                     components: []
                 });
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
+                return;
             }
 
             if (action === 'back' && parts[1] === 'main') {
-                return interaction.update({
+                await interaction.update({
                     content: null,
                     embeds: [buildMainStoreEmbed(interaction.guild, interaction.user.id)],
                     components: [buildCategoryButtons(interaction.user.id)]
                 });
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
+                return;
             }
 
             if (action === 'cat') {
@@ -600,6 +605,8 @@ client.on('interactionCreate', async (interaction) => {
                     embeds: [listEmbed],
                     components: [menuRow, navRow]
                 });
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
             }
         }
 
@@ -617,9 +624,6 @@ client.on('interactionCreate', async (interaction) => {
                 const allItems = [...ITEMS.ranks, ...ITEMS.permits];
                 const item = allItems.find(i => i.value === selectedValue);
                 if (!item) return;
-
-                ticketOwners.set(interaction.channel.id, interaction.user.id);
-                startInactivityTimer(interaction.channel.id, interaction.user.id);
 
                 if (item.chooseCount && item.chooseCount > 0) {
                     const pickEmbed = new EmbedBuilder()
@@ -652,26 +656,32 @@ client.on('interactionCreate', async (interaction) => {
                             .setStyle(ButtonStyle.Secondary)
                     );
 
-                    return interaction.update({
+                    await interaction.update({
                         content: null,
                         embeds: [pickEmbed],
                         components: [menuRow, navRow]
                     });
+                    ticketOwners.set(interaction.channel.id, interaction.user.id);
+                    startInactivityTimer(interaction.channel.id, interaction.user.id);
+                    return;
                 }
 
                 const autoPermits = item.autoPermits || [];
+                await interaction.update({
+                    content: null,
+                    embeds: [buildInvoiceEmbed(item, autoPermits)],
+                    components: []
+                });
+
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
+
                 pendingPurchases.set(interaction.channel.id, {
                     buyerId: interaction.user.id,
                     item,
                     selectedPermits: autoPermits
                 });
                 savePurchases(pendingPurchases);
-
-                await interaction.update({
-                    content: null,
-                    embeds: [buildInvoiceEmbed(item, autoPermits)],
-                    components: []
-                });
 
                 await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`).catch(console.error);
             }
@@ -685,7 +695,6 @@ client.on('interactionCreate', async (interaction) => {
                     .map(val => SELECTABLE_RANK_PERMITS.find(p => p.value === val)?.roleId)
                     .filter(Boolean);
 
-                // الرد الفوري على التفاعل أولاً لتجنب انتهاء مهلة 3 ثوانٍ
                 await interaction.update({
                     content: null,
                     embeds: [buildInvoiceEmbed(rankItem, chosenPermitRoleIds)],
