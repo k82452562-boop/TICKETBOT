@@ -1,25 +1,20 @@
-// تشغيل الخادم الوهمي أولاً للبقاء أونلاين 24 ساعة
-try {
-    require('./server.js');
-} catch (e) {
-    console.log("Server file skipped.");
-}
-
-const { 
-    Client, 
-    GatewayIntentBits, 
-    EmbedBuilder, 
-    ActionRowBuilder, 
-    ButtonBuilder, 
-    ButtonStyle, 
-    StringSelectMenuBuilder, 
-    ModalBuilder,
-    TextInputBuilder,
-    TextInputStyle,
-    ChannelType, 
-    PermissionFlagsBits 
+const fs = require('fs');
+const path = require('path');
+const {
+    Client,
+    GatewayIntentBits,
+    EmbedBuilder,
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    StringSelectMenuBuilder
 } = require('discord.js');
-require('dotenv').config();
+
+// التحقق الإلزامي من وجود متغير البيئة TOKEN داخل الخادم
+if (!process.env.TOKEN || !process.env.TOKEN.trim()) {
+    console.error('Error: Environment variable TOKEN is required and not set.');
+    process.exit(1);
+}
 
 const client = new Client({
     intents: [
@@ -30,639 +25,262 @@ const client = new Client({
     ]
 });
 
-// ⚙️ الثوابت والآيديات
-const STAFF_ROLE_ID = '1545520633939624006'; // رتبة الإدارة العامة
-const HIGHER_STAFF_ROLE_ID = '1545520950064316516'; // رتبة الشكاوى والمسؤولين العليا
-const LOG_CHANNEL_ID = '1543094678038257784'; // روم اللوق
-const TICKET_CATEGORY_ID = '1546498225404379279'; // كاتجوري التكتات
+// ================= الإعدادات الأساسية =================
+const CONFIG = {
+    TOKEN: process.env.TOKEN.trim(),
+    PREFIX: '-',
+    RECIPIENT_ID: '391638472022163456', // حساب استلام الكريديت
+    LOG_CHANNEL_ID: '1543076071195410462', // روم لوق التحويلات (مراقبة بروبوت)
+    PURCHASE_LOG_CHANNEL_ID: '1553848524205072474', // روم لوق المشتريات المكتملة
+    ADMIN_ROLE_ID: '1545520633939624006', // رتبة الإدارة المسموح لها بأمر -تم
+    PROBOT_ID: '282859044593598464', // آيدي بروبوت الرسمي
+    EMBED_COLOR: '#1E1F22' // لون الإيمبد
+};
 
-const ticketsData = new Map();
+// ================= قائمة الرتب والتصاريح =================
+const ITEMS = {
+    ranks: [
+        { label: 'زعيم النظيم', value: 'rank_zaeem', roleId: '1550963030542651433', priceText: '300m', amount: 300000000 },
+        { label: 'ملك النظيم', value: 'rank_malik', roleId: '1543165725693186048', priceText: '125m', amount: 125000000 },
+        { label: 'بكج النظيم', value: 'rank_pkg', roleId: '1543168307228577844', priceText: '85m', amount: 85000000 },
+        { label: 'بلاك كينج', value: 'rank_black', roleId: '1543166127264235580', priceText: '50m', amount: 50000000 },
+        { label: 'بلاتنيوم', value: 'rank_plat', roleId: '1545689308692881408', priceText: '25m', amount: 25000000 }
+    ],
+    permits: [
+        { label: 'تصريح تجاليد', value: 'perm_wraps', roleId: '1545694795396161556', priceText: '15m', amount: 15000000 },
+        { label: 'تصريح تعديل اكثر', value: 'perm_mod', roleId: '1543174913916149790', priceText: '15m', amount: 15000000 },
+        { label: 'تصريح فك لوح', value: 'perm_plates', roleId: '1543174784064553102', priceText: '15m', amount: 15000000 },
+        { label: 'تصريح نيكل', value: 'perm_nickel', roleId: '1543170454741581874', priceText: '15m', amount: 15000000 },
+        { label: 'تصريح سبورت', value: 'perm_sport', roleId: '1543173651908526111', priceText: '20m', amount: 20000000 },
+        { label: 'تصريح رفاهيه', value: 'perm_luxury', roleId: '1543174052137537607', priceText: '20m', amount: 20000000 },
+        { label: 'تصريح مركبات ممنوعه', value: 'perm_banned', roleId: '1545694957027852359', priceText: '55m', amount: 55000000 }
+    ]
+};
 
-// 📢 دالة إرسال اللوق العامة
-async function sendLog(guild, content, embed) {
+// ================= حفظ واسترجاع الطلبات المعلقة =================
+const STORAGE_FILE = path.join(__dirname, 'purchases.json');
+
+function loadPurchases() {
     try {
-        const logChannel = guild.channels.cache.get(LOG_CHANNEL_ID);
-        if (logChannel) {
-            const options = {};
-            if (content) options.content = content;
-            if (embed) options.embeds = [embed];
-            await logChannel.send(options);
+        if (!fs.existsSync(STORAGE_FILE)) {
+            fs.writeFileSync(STORAGE_FILE, JSON.stringify({}, null, 2));
+            return new Map();
         }
+        const raw = fs.readFileSync(STORAGE_FILE, 'utf8');
+        const data = JSON.parse(raw || '{}');
+        return new Map(Object.entries(data));
     } catch (err) {
-        console.log('❌ خطأ في إرسال اللوق:', err);
+        console.error('Error loading purchases.json:', err);
+        return new Map();
     }
+}
+
+function savePurchases(map) {
+    try {
+        const obj = Object.fromEntries(map.entries());
+        fs.writeFileSync(STORAGE_FILE, JSON.stringify(obj, null, 2));
+    } catch (err) {
+        console.error('Error saving purchases.json:', err);
+    }
+}
+
+const pendingPurchases = loadPurchases();
+
+// دالة إرسال سجل الشراء في روم اللوق
+async function sendPurchaseLog(guild, buyerId, item, ticketChannel, methodText) {
+    const logChannel = await guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
+    if (!logChannel) return;
+
+    const logEmbed = new EmbedBuilder()
+        .setColor(CONFIG.EMBED_COLOR)
+        .setTitle('سجل عملية شراء مكتملة')
+        .addFields(
+            { name: 'المشتري', value: `<@${buyerId}>`, inline: true },
+            { name: 'المنتج / الرتبة', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
+            { name: 'السعر', value: `\`${item.priceText}\``, inline: true },
+            { name: 'حالة التسليم', value: `تم التسليم (${methodText})`, inline: true },
+            { name: 'التكت', value: `<#${ticketChannel.id}> (\`${ticketChannel.name}\`)`, inline: true }
+        )
+        .setTimestamp();
+
+    await logChannel.send({ embeds: [logEmbed] }).catch(console.error);
 }
 
 client.once('ready', () => {
-    console.log(`[!] ارحب! البوت الفاخر شغال بأعلى أداء باسم: ${client.user.tag} 👑🚀`);
-    client.user.setActivity('منتدى النظيم 🛡️ | النظام الملكي المطور', { type: 0 });
+    console.log(`Logged in as ${client.user.tag}`);
 });
 
-// 📩 الأوامر النصية
-client.on('messageCreate', async message => {
-    if (message.author.bot || !message.guild) return;
+// ================= أوامر الشات (-شراء / -تحويل / -تم) =================
+client.on('messageCreate', async (message) => {
+    if (message.author.bot && message.author.id !== CONFIG.PROBOT_ID) return;
 
-    const args = message.content.trim().split(/ +/);
-    const command = args[0].toLowerCase();
+    // 1. مراقبة روم التحويلات للتأكد من الدفع التلقائي
+    if (message.channel.id === CONFIG.LOG_CHANNEL_ID && message.author.id === CONFIG.PROBOT_ID) {
+        const content = message.content;
+        if (content.includes('has transferred') && content.includes(CONFIG.RECIPIENT_ID)) {
+            const amountMatch = content.match(/`\$(\d+)`/);
+            if (!amountMatch) return;
 
-    // 1️⃣ أمر Setup قائمة التكتات
-    if (command === '!setup' || command === 'سيت_اب') {
-        if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) {
-            return message.reply('❌ يا طويل العمر ما عندك صلاحية تستخدم هالأمر!');
+            const transferredAmount = parseInt(amountMatch[1], 10);
+
+            for (const [channelId, purchase] of pendingPurchases.entries()) {
+                if (purchase.item.amount === transferredAmount) {
+                    const ticketChannel = await client.channels.fetch(channelId).catch(() => null);
+                    if (!ticketChannel) continue;
+
+                    const member = await message.guild.members.fetch(purchase.buyerId).catch(() => null);
+                    if (member) {
+                        await member.roles.add(purchase.item.roleId).catch(console.error);
+                    }
+
+                    pendingPurchases.delete(channelId);
+                    savePurchases(pendingPurchases);
+
+                    const successEmbed = new EmbedBuilder()
+                        .setColor('#2B2D31')
+                        .setTitle('اكتملت عملية الشراء بنجاح')
+                        .setDescription(
+                            `**المشتري:** <@${purchase.buyerId}>\n` +
+                            `**المنتج:** ${purchase.item.label}\n` +
+                            `**المبلغ المستلم:** \`$${transferredAmount.toLocaleString()}\`\n` +
+                            `**الحالة:** تم تسليم الرتبة تلقائياً.`
+                        );
+
+                    await ticketChannel.send({ content: '-تم', embeds: [successEmbed] });
+                    await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, ticketChannel, 'تلقائي');
+                    break;
+                }
+            }
         }
+        return;
+    }
 
+    if (!message.content.startsWith(CONFIG.PREFIX)) return;
+    const args = message.content.slice(CONFIG.PREFIX.length).trim().split(/ +/);
+    const command = args.shift().toLowerCase();
+
+    // 2. أمر -شراء أو -تحويل
+    if (command === 'شراء' || command === 'تحويل') {
         const embed = new EmbedBuilder()
-            .setTitle('نظام التذاكر | الدعم الفني 🎫')
-            .setDescription(`
-نرحّب بكم، ونفيدكم بأنه في حال وجود استفسار أو طلب مساعدة، يُرجى إنشاء تذكرة عبر القسم المخصص، مع توضيح تفاصيل الطلب بشكل دقيق لضمان سرعة المعالجة وتقديم الدعم اللازم.
+            .setColor(CONFIG.EMBED_COLOR)
+            .setTitle('نظام المتجر والتحويل الآلي')
+            .setDescription('اختر القسم المطلوب من الأزرار أدناه لعرض القائمة والأسعار.');
 
-نأمل الالتزام بفتح تذكرة واحدة لكل موضوع، وسيتم التعامل مع طلبكم والرد عليه في أقرب وقت ممكن.
-
-شكرًا لتعاونكم، ونسعد بخدمتكم دائمًا.
-            `)
-            .setColor('#FFD700')
-            .setThumbnail(message.guild.iconURL({ dynamic: true }))
-            .setFooter({ text: 'نظام الدعم الآلي • منتدى النظيم', iconURL: client.user.displayAvatarURL() })
-            .setTimestamp();
-
-        const menuRow = new ActionRowBuilder().addComponents(
-            new StringSelectMenuBuilder()
-                .setCustomId('ticket_select_menu')
-                .setPlaceholder('👑 اضغط هنا واختر قسم التكت المناسب...')
-                .addOptions([
-                    { label: 'قسم الدعم الفني والمشاكل', description: 'بلاغات اللاعبين والمشاكل التقنية', value: 'support_ticket', emoji: '🛠️' },
-                    { label: 'قسم الاستفسارات العامة', description: 'لأي سؤال أو استفسار عام', value: 'general_ticket', emoji: '💬' },
-                    { label: 'قسم الشكوى على إداري', description: 'رفع شكوى خاصة ومباشرة للإدارة العليا', value: 'admin_complaint_ticket', emoji: '⚖️' },
-                    { label: 'قسم المتجر والشراء (Store)', description: 'للشراء والشحن والاستفسار', value: 'store_ticket', emoji: '💎' },
-                    { label: 'تحديث وتفريغ القائمة', description: 'إعادة تصفير خيار القائمة', value: 'refresh_menu_option', emoji: '🔄' },
-                ]),
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(`cat_ranks_${message.author.id}`)
+                .setLabel('الرتب الشرائية')
+                .setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder()
+                .setCustomId(`cat_permits_${message.author.id}`)
+                .setLabel('التصاريح')
+                .setStyle(ButtonStyle.Secondary)
         );
 
-        await message.channel.send({ embeds: [embed], components: [menuRow] });
-        await message.delete().catch(() => {});
-        return;
+        await message.reply({ embeds: [embed], components: [row] });
     }
 
-    // 2️⃣ أوامر الباند
-    const banCommands = ['بنعالي', '!بنعالي', 'بنعال_براء', '!بنعال_براء', 'بنعال_حرب', '!بنعال_حرب', 'بنعال_ريان', '!بنعال_ريان'];
-    if (banCommands.includes(command)) {
-        if (!message.member.permissions.has(PermissionFlagsBits.BanMembers)) {
-            return message.reply('❌ ما عندك صلاحية تعطي بنعال يا غالي!');
+    // 3. أمر -تم (يدوي للإدارة في حال الحاجة)
+    if (command === 'تم') {
+        if (!message.member.roles.cache.has(CONFIG.ADMIN_ROLE_ID)) {
+            return message.reply({ content: 'هذا الأمر مخصص لطاقم الإدارة فقط.' });
         }
-        const target = message.mentions.members.first() || await message.guild.members.fetch(args[1]).catch(() => null);
-        if (!target) return message.reply(`❌ منشن الشخص أو اكتب الآيدي حقه!`);
-        if (!target.bannable) return message.reply('❌ ما أقدر أبنّده!');
-        const reason = args.slice(2).join(' ') || 'بدون سبب محدد';
-        try {
-            await target.ban({ reason: `الأمر: ${command} | بواسطة: ${message.author.tag} \vert{} السبب: ${reason}` });
-            await message.channel.send(`✅ **${target.user.username}** banned from the server! ✈️`);
-        } catch (err) {
-            await message.reply('❌ حدث خطأ أثناء تنفيذ أمر الباند.');
+
+        const purchase = pendingPurchases.get(message.channel.id);
+        if (!purchase) {
+            return message.reply({ content: 'لا توجد عملية شراء معلقة في هذه القناة حالياً.' });
         }
-        return;
-    }
 
-    // 3️⃣ أمر مسح الشات
-    if (command === 'مسح' || command === '!clear' || command === 'clear') {
-        if (!message.member.permissions.has(PermissionFlagsBits.ManageMessages)) return message.reply('❌ ما عندك صلاحية!');
-        const amount = parseInt(args[1]);
-        if (isNaN(amount) || amount < 1 || amount > 100) return message.reply('❌ حدد عدد الرسائل من 1 إلى 100!');
-        await message.channel.bulkDelete(amount, true).catch(() => {});
-        const msg = await message.channel.send(`🧹 **تم تنظيف الشات ومسح ${amount} رسالة بنجاح!**`);
-        setTimeout(() => msg.delete().catch(() => {}), 3000);
-        return;
-    }
-
-    // 4️⃣ أمر كتم العضو
-    if (command === 'اسكت' || command === '!timeout' || command === 'timeout') {
-        if (!message.member.permissions.has(PermissionFlagsBits.ModerateMembers)) return message.reply('❌ ما عندك صلاحية!');
-        const target = message.mentions.members.first() || await message.guild.members.fetch(args[1]).catch(() => null);
-        if (!target) return message.reply('❌ منشن الشخص!');
-        const minutes = parseInt(args[2]) || 5;
-        try {
-            await target.timeout(minutes * 60 * 1000, `بواسطة: ${message.author.tag}`);
-            await message.channel.send(`🤐 تم إعطاء كتم للعضو <@${target.id}> لمدة ${minutes} دقايق.`);
-        } catch (err) {
-            await message.reply('❌ ما قدرت أعطيه كتم.');
+        const member = await message.guild.members.fetch(purchase.buyerId).catch(() => null);
+        if (!member) {
+            return message.reply({ content: 'تعذر العثور على العضو في السيرفر.' });
         }
-        return;
-    }
 
-    // 5️⃣ أمر معلومات الحساب
-    if (command === 'معلومات' || command === 'بروفايل' || command === '!userinfo') {
-        const target = message.mentions.members.first() || message.member;
-        const userEmbed = new EmbedBuilder()
-            .setTitle(`👤 بطاقة بيانات العضو: ${target.user.username}`)
-            .setThumbnail(target.user.displayAvatarURL({ dynamic: true, size: 512 }))
-            .setColor('#9B59B6')
-            .addFields(
-                { name: '🆔 آيدي العضو:', value: `\`${target.id}\``, inline: true },
-                { name: '🏷️ اللقب بالسيرفر:', value: `${target.displayName}`, inline: true },
-                { name: '📅 تاريخ إنشاء الحساب:', value: `<t:${Math.floor(target.user.createdTimestamp / 1000)}:R>`, inline: false },
-                { name: '📥 تاريخ الانضمام للسيرفر:', value: `<t:${Math.floor(target.joinedTimestamp / 1000)}:R>`, inline: false },
-                { name: '👑 أعلى رتبة يملكها:', value: `${target.roles.highest}`, inline: true }
-            )
-            .setFooter({ text: `طلب بواسطة: ${message.author.tag}` })
-            .setTimestamp();
-        await message.channel.send({ embeds: [userEmbed] });
-        return;
-    }
-
-    // 6️⃣ أمر إحصائيات السيرفر
-    if (command === 'السيرفر' || command === '!server' || command === 'server') {
-        const serverEmbed = new EmbedBuilder()
-            .setTitle(`📊 إحصائيات سيرفر: ${message.guild.name}`)
-            .setThumbnail(message.guild.iconURL({ dynamic: true }))
-            .setColor('#3498DB')
-            .addFields(
-                { name: '👥 عدد الأعضاء الإجمالي:', value: `**${message.guild.memberCount}** عضو`, inline: true },
-                { name: '👑 مالك السيرفر:', value: `<@${message.guild.ownerId}>`, inline: true },
-                { name: '🚀 عدد البوستات (Boosts):', value: `**${message.guild.premiumSubscriptionCount || 0}** بوست`, inline: true },
-                { name: '🆔 آيدي السيرفر:', value: `\`${message.guild.id}\``, inline: false }
-            )
-            .setFooter({ text: 'منتدى النظيم الملكي' })
-            .setTimestamp();
-        await message.channel.send({ embeds: [serverEmbed] });
-        return;
-    }
-
-    // 7️⃣ أمر البينغ
-    if (command === 'بينغ' || command === '!ping' || command === 'ping') {
-        const msg = await message.reply('⚡ جاري قياس سرعة الاستجابة...');
-        const ping = msg.createdTimestamp - message.createdTimestamp;
-        await msg.edit(`🚀 **سرعة البوت:** \`${ping}ms\` | **سيرفرات الديسكورد:** \`${Math.round(client.ws.ping)}ms\``);
-        return;
+        await member.roles.add(purchase.item.roleId)
+            .then(async () => {
+                pendingPurchases.delete(message.channel.id);
+                savePurchases(pendingPurchases);
+                await message.channel.send(`تم تسليم **${purchase.item.label}** للعضو <@${purchase.buyerId}> بنجاح.`);
+                await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, message.channel, `يدوي بواسطة <@${message.author.id}>`);
+            })
+            .catch(() => {
+                message.reply('تعذر إعطاء الرتبة، تأكد من أن رتبة البوت أعلى من الرتبة المطلوبة.');
+            });
     }
 });
 
-// 🛠️ التفاعلات والأزرار
-client.on('interactionCreate', async interaction => {
+// ================= التفاعل مع الأزرار والقوائم =================
+client.on('interactionCreate', async (interaction) => {
+    // 1. اختيار القسم (رتب شرائية أو تصاريح)
+    if (interaction.isButton()) {
+        const [prefix, category, authorId] = interaction.customId.split('_');
+        if (prefix !== 'cat') return;
 
-    // 1️⃣ اختيار القسم من القائمة المنسدلة
-    if (interaction.isStringSelectMenu() && interaction.customId === 'ticket_select_menu') {
-        const selectedValue = interaction.values[0];
-
-        if (selectedValue === 'refresh_menu_option') {
-            return interaction.reply({ content: '🔄 تم تحديث القائمة بنجاح!', ephemeral: true });
+        if (interaction.user.id !== authorId) {
+            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب الأمر فقط.', ephemeral: true });
         }
 
-        if (selectedValue === 'admin_complaint_ticket') {
-            const modal = new ModalBuilder()
-                .setCustomId('admin_complaint_modal')
-                .setTitle('⚖️ نموذج تقديم شكوى على إداري');
+        const selectedList = category === 'ranks' ? ITEMS.ranks : ITEMS.permits;
+        const placeholderText = category === 'ranks' ? 'اختر الرتبة الشرائية...' : 'اختر التصريح المطلوب...';
 
-            const adminInput = new TextInputBuilder()
-                .setCustomId('complaint_admin_name')
-                .setLabel('اسم الإداري المشكوى عليه / الآيدي')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            const detailsInput = new TextInputBuilder()
-                .setCustomId('complaint_details')
-                .setLabel('ما هي مشكلتك بالتفصيل؟')
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(true);
-
-            const proofInput = new TextInputBuilder()
-                .setCustomId('complaint_proof')
-                .setLabel('هل يوجد أدلة؟ (صور / روابط / فيديو)')
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(false);
-
-            modal.addComponents(
-                new ActionRowBuilder().addComponents(adminInput),
-                new ActionRowBuilder().addComponents(detailsInput),
-                new ActionRowBuilder().addComponents(proofInput)
+        const selectMenu = new StringSelectMenuBuilder()
+            .setCustomId(`select_${category}_${authorId}`)
+            .setPlaceholder(placeholderText)
+            .addOptions(
+                selectedList.map(item => ({
+                    label: item.label,
+                    description: `السعر: ${item.priceText}`,
+                    value: item.value
+                }))
             );
 
-            return await interaction.showModal(modal);
-        }
+        const row = new ActionRowBuilder().addComponents(selectMenu);
 
-        const guild = interaction.guild;
-        const member = interaction.member;
-
-        let categoryName = 'دعم';
-        let categoryPrefix = 'تكت-دعم';
-        let categoryColor = '#FFD700';
-
-        if (selectedValue === 'support_ticket') { 
-            categoryName = 'دعم فني'; 
-            categoryPrefix = 'تكت-دعم-فني'; 
-            categoryColor = '#FF3366'; 
-        } else if (selectedValue === 'general_ticket') { 
-            categoryName = 'استفسار عام'; 
-            categoryPrefix = 'تكت-استفسار-عام'; 
-            categoryColor = '#00FFCC'; 
-        } else if (selectedValue === 'store_ticket') { 
-            categoryName = 'متجر وشراء'; 
-            categoryPrefix = 'تكت-متجر'; 
-            categoryColor = '#FFCC00'; 
-        }
-
-        // اسم الروم بالعربي وبصيغة مقبولة في ديسكورد
-        const channelName = `${categoryPrefix}-${member.user.username.toLowerCase()}`;
-        
-        await interaction.deferReply({ ephemeral: true });
-
-        try {
-            const ticketChannel = await guild.channels.create({
-                name: channelName,
-                type: ChannelType.GuildText,
-                parent: TICKET_CATEGORY_ID,
-                topic: member.id,
-                permissionOverwrites: [
-                    { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-                    { id: member.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-                    { id: STAFF_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-                    { id: HIGHER_STAFF_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-                    { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels] }
-                ],
-            });
-
-            ticketsData.set(ticketChannel.id, {
-                ownerId: member.id,
-                category: categoryName,
-                claimedBy: null,
-                closedBy: null,
-                addedUsers: [],
-                createdAt: Date.now()
-            });
-
-            const welcomeEmbed = new EmbedBuilder()
-                .setTitle(`🎫 تكت جديد | قسم: ${categoryName}`)
-                .setDescription(`يا هلا والله ومسهلا بك يا <@${member.id}>!\n\n**الرجاء كتابة طلبك أو مشكلتك فوراً بدون الانتظار.**\nطاقم الإدارة تلقى الإشعار وسيقوم بالرد عليك بأسرع وقت 🚀`)
-                .setColor(categoryColor);
-
-            const controlRow1 = new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId('claim_ticket').setLabel('🙋‍♂️ | استلام التكت').setStyle(ButtonStyle.Success),
-                new ButtonBuilder().setCustomId('add_user').setLabel('➕ | إضافة عضو').setStyle(ButtonStyle.Primary),
-                new ButtonBuilder().setCustomId('summon_user').setLabel('🔔 | تنبيه العضو').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('summon_staff').setLabel('📢 | إشعار الإدارة').setStyle(ButtonStyle.Secondary)
-            );
-
-            const controlRow2 = new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId('user_info_button').setLabel('👤 | معلومات العضو').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('unclaim_ticket').setLabel('🔄 | تفريغ الاستلام').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('close_ticket').setLabel('🔒 | إغلاق التكت').setStyle(ButtonStyle.Danger)
-            );
-
-            await ticketChannel.send({ 
-                content: `<@${member.id}> \vert{} <@&${STAFF_ROLE_ID}>`, 
-                embeds: [welcomeEmbed], 
-                components: [controlRow1, controlRow2] 
-            });
-
-            await interaction.editReply({ content: `✅ تم إنشاء التكت بنجاح: ${ticketChannel}` });
-
-        } catch (error) {
-            console.error('❌ خطأ حرج أثناء إنشاء روم التكت:', error);
-            await interaction.editReply({ content: `❌ حدث خطأ أثناء إنشاء التكت. (${error.message})` }).catch(() => {});
-        }
-    }
-
-    // 2️⃣ نموذج الشكوى
-    if (interaction.isModalSubmit() && interaction.customId === 'admin_complaint_modal') {
-        const guild = interaction.guild;
-        const member = interaction.member;
-
-        const adminTarget = interaction.fields.getTextInputValue('complaint_admin_name');
-        const details = interaction.fields.getTextInputValue('complaint_details');
-        const proof = interaction.fields.getTextInputValue('complaint_proof') || 'لا يوجد أدلة مرفقة';
-
-        const channelName = `تكت-شكوى-${member.user.username.toLowerCase()}`;
-
-        await interaction.deferReply({ ephemeral: true });
-
-        try {
-            const ticketChannel = await guild.channels.create({
-                name: channelName,
-                type: ChannelType.GuildText,
-                parent: TICKET_CATEGORY_ID,
-                topic: member.id,
-                permissionOverwrites: [
-                    { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-                    { id: member.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-                    { id: HIGHER_STAFF_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-                    { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels] }
-                ],
-            });
-
-            ticketsData.set(ticketChannel.id, {
-                ownerId: member.id,
-                category: 'شكوى على إداري',
-                claimedBy: null,
-                closedBy: null,
-                addedUsers: [],
-                createdAt: Date.now()
-            });
-
-            const complaintEmbed = new EmbedBuilder()
-                .setTitle('⚖️ تكت شكوى على إداري (حسّاس وخاص)')
-                .setDescription(`أهلاً بك <@${member.id}>، تم إرسال شكواك للجهات العليا المختصة وسيتعاملون مع طلبك بأقصى سرية.`)
-                .addFields(
-                    { name: '👤 الإداري المشكوى عليه:', value: `\`\`\`${adminTarget}\`\`\``, inline: false },
-                    { name: '📝 تفاصيل الشكوى:', value: `\`\`\`${details}\`\`\``, inline: false },
-                    { name: '📂 الأدلة والمرفقات:', value: `\`\`\`${proof}\`\`\``, inline: false }
-                )
-                .setColor('#E74C3C')
-                .setTimestamp();
-
-            const controlRow1 = new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId('claim_ticket').setLabel('🙋‍♂️ | استلام التكت').setStyle(ButtonStyle.Success),
-                new ButtonBuilder().setCustomId('add_user').setLabel('➕ | إضافة عضو').setStyle(ButtonStyle.Primary),
-                new ButtonBuilder().setCustomId('summon_user').setLabel('🔔 | تنبيه العضو').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('summon_staff').setLabel('📢 | إشعار المسؤولين').setStyle(ButtonStyle.Secondary)
-            );
-
-            const controlRow2 = new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId('user_info_button').setLabel('👤 | معلومات العضو').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('unclaim_ticket').setLabel('🔄 | تفريغ الاستلام').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('close_ticket').setLabel('🔒 | إغلاق التكت').setStyle(ButtonStyle.Danger)
-            );
-
-            await ticketChannel.send({ 
-                content: `<@${member.id}> \vert{} <@&${HIGHER_STAFF_ROLE_ID}>`, 
-                embeds: [complaintEmbed], 
-                components: [controlRow1, controlRow2] 
-            });
-
-            await interaction.editReply({ content: `✅ تم فتح تكت الشكوى بنجاح وسيتم معالجته بسرية: ${ticketChannel}` });
-
-        } catch (error) {
-            console.error('❌ خطأ إنشاء تكت الشكوى بالتفصيل:', error);
-            await interaction.editReply({ content: `❌ حدث خطأ أثناء فتح تكت الشكوى. (${error.message})` });
-        }
-    }
-
-    // 3️⃣ 🙋‍♂️ زر استلام التكت
-    if (interaction.isButton() && interaction.customId === 'claim_ticket') {
-        const isStaff = interaction.member.roles.cache.has(STAFF_ROLE_ID) || interaction.member.roles.cache.has(HIGHER_STAFF_ROLE_ID) || interaction.member.permissions.has(PermissionFlagsBits.Administrator);
-        if (!isStaff) return interaction.reply({ content: '❌ هذا الزر مخصص للإدارة فقط يا بعد حيي!', ephemeral: true });
-
-        const data = ticketsData.get(interaction.channel.id) || { claimedBy: null };
-
-        if (data.claimedBy) {
-            return interaction.reply({ 
-                content: `❌ **التكت مستلم سابقاً بواسطة الإداري:** <@${data.claimedBy}>!`, 
-                ephemeral: true 
-            });
-        }
-
-        data.claimedBy = interaction.user.id;
-        ticketsData.set(interaction.channel.id, data);
-
-        try {
-            await interaction.channel.permissionOverwrites.edit(STAFF_ROLE_ID, {
-                ViewChannel: true,
-                SendMessages: false,
-                ReadMessageHistory: true
-            });
-
-            await interaction.channel.permissionOverwrites.edit(interaction.user.id, {
-                ViewChannel: true,
-                SendMessages: true,
-                ReadMessageHistory: true
-            });
-
-            await interaction.channel.permissionOverwrites.edit(HIGHER_STAFF_ROLE_ID, {
-                ViewChannel: true,
-                SendMessages: true,
-                ReadMessageHistory: true
-            });
-
-            const rows = interaction.message.components.map(row => {
-                const newRow = ActionRowBuilder.from(row);
-                newRow.components.forEach(comp => {
-                    if (comp.data.custom_id === 'claim_ticket') {
-                        comp.setDisabled(true).setLabel(`مستلمة من: ${interaction.user.username}`);
-                    }
-                });
-                return newRow;
-            });
-
-            await interaction.update({ components: rows });
-            
-            const claimEmbed = new EmbedBuilder()
-                .setTitle('🙋‍♂️ استلام تكت')
-                .setDescription(`تم استلام التكت بواسطة: <@${interaction.user.id}>`)
-                .setColor('#F1C40F')
-                .setTimestamp();
-
-            await interaction.channel.send({ embeds: [claimEmbed] });
-
-            const claimLogEmbed = new EmbedBuilder()
-                .setTitle('📥 إشعار استلام تذكرة جديد')
-                .setDescription(`🙋‍♂️ قام الإداري <@${interaction.user.id}> (\`${interaction.user.id}\`) باستلام التكت **#${interaction.channel.name}**`)
-                .setColor('#2ECC71')
-                .setTimestamp();
-
-            await sendLog(interaction.guild, `🙋‍♂️ قام الإداري <@${interaction.user.id}> باستلام التكت ${interaction.channel.name}`, claimLogEmbed);
-
-        } catch (err) {
-            console.log('خطأ في استلام التكت وتعديل الصلاحيات:', err);
-        }
-    }
-
-    // 4️⃣ 🔄 زر تفريغ الاستلام
-    if (interaction.isButton() && interaction.customId === 'unclaim_ticket') {
-        const data = ticketsData.get(interaction.channel.id);
-        if (!data || !data.claimedBy) {
-            return interaction.reply({ content: '⚠️ التكت مو مستلم أصلاً عشان تفرغه!', ephemeral: true });
-        }
-
-        const isClaimer = interaction.user.id === data.claimedBy;
-        const isHigherStaff = interaction.member.roles.cache.has(HIGHER_STAFF_ROLE_ID) || interaction.member.permissions.has(PermissionFlagsBits.Administrator);
-
-        if (!isClaimer && !isHigherStaff) {
-            return interaction.reply({ 
-                content: `❌ **عفواً! فقط الإداري المستلم للتكت (<@${data.claimedBy}>) أو الإدارة العليا هم من يستطيعون تفريغ التكت!**`, 
-                ephemeral: true 
-            });
-        }
-
-        data.claimedBy = null;
-        ticketsData.set(interaction.channel.id, data);
-
-        try {
-            await interaction.channel.permissionOverwrites.edit(STAFF_ROLE_ID, {
-                ViewChannel: true,
-                SendMessages: true,
-                ReadMessageHistory: true
-            });
-
-            const rows = interaction.message.components.map(row => {
-                const newRow = ActionRowBuilder.from(row);
-                newRow.components.forEach(comp => {
-                    if (comp.data.custom_id === 'claim_ticket') {
-                        comp.setDisabled(false).setLabel('🙋‍♂️ | استلام التكت');
-                    }
-                });
-                return newRow;
-            });
-
-            await interaction.update({ components: rows });
-            await interaction.followUp({ content: `🔄 **تم إلغاء الاستلام وتفريغ التكت بنجاح! تم إعادة صلاحية الكتابة لطاقم الإدارة.**` });
-
-        } catch (err) {
-            console.log('خطأ أثناء تفريغ التكت:', err);
-        }
-    }
-
-    // 5️⃣ 👤 زر معلومات العضو
-    if (interaction.isButton() && interaction.customId === 'user_info_button') {
-        const ownerId = interaction.channel.topic;
-        if (!ownerId) return interaction.reply({ content: '❌ متعذر العثور على صاحب التكت.', ephemeral: true });
-
-        const targetMember = await interaction.guild.members.fetch(ownerId).catch(() => null);
-        if (!targetMember) return interaction.reply({ content: '❌ العضو غير موجود بالسيرفر حالياً.', ephemeral: true });
-
-        const infoEmbed = new EmbedBuilder()
-            .setTitle(`👤 بطاقة بيانات صاحب التكت: ${targetMember.user.username}`)
-            .setThumbnail(targetMember.user.displayAvatarURL({ dynamic: true }))
-            .setColor('#3498DB')
-            .addFields(
-                { name: '🆔 الآيدي:', value: `\`${targetMember.id}\``, inline: true },
-                { name: '🏷️ اسمه بالسيرفر:', value: `${targetMember.displayName}`, inline: true },
-                { name: '📅 انضمامه للسيرفر:', value: `<t:${Math.floor(targetMember.joinedTimestamp / 1000)}:R>`, inline: false },
-                { name: '📅 إنشاء الحساب:', value: `<t:${Math.floor(targetMember.user.createdTimestamp / 1000)}:R>`, inline: false }
-            )
-            .setFooter({ text: `طلب بواسطة: ${interaction.user.tag}` })
-            .setTimestamp();
-
-        await interaction.reply({ embeds: [infoEmbed], ephemeral: false });
-    }
-
-    // 6️⃣ إضافة عضو
-    if (interaction.isButton() && interaction.customId === 'add_user') {
-        const isStaff = interaction.member.roles.cache.has(STAFF_ROLE_ID) || interaction.member.roles.cache.has(HIGHER_STAFF_ROLE_ID) || interaction.member.permissions.has(PermissionFlagsBits.Administrator);
-        if (!isStaff) return interaction.reply({ content: '❌ هذا الزر مخصص للإدارة فقط!', ephemeral: true });
-
-        await interaction.reply({ content: '💬 **منشن العضو أو اكتب الآيدي حقه في الشات الآن...**', ephemeral: true });
-
-        const filter = m => m.author.id === interaction.user.id;
-        const collector = interaction.channel.createMessageCollector({ filter, time: 30000, max: 1 });
-
-        collector.on('collect', async message => {
-            const cleanInput = message.content.trim().replace(/[<@!>]/g, '');
-            const targetMember = message.mentions.members.first() || await interaction.guild.members.fetch(cleanInput).catch(() => null);
-
-            if (!targetMember) {
-                await message.delete().catch(() => {});
-                return interaction.followUp({ content: '❌ لم يتم العثور على العضو!', ephemeral: true });
-            }
-
-            try {
-                const data = ticketsData.get(interaction.channel.id);
-                if (data && !data.addedUsers.includes(targetMember.id)) data.addedUsers.push(targetMember.id);
-
-                await interaction.channel.permissionOverwrites.edit(targetMember.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
-                await message.delete().catch(() => {});
-                await interaction.channel.send({ content: `✅ تم إضافة العضو <@${targetMember.id}> للتكت بنجاح.` });
-
-            } catch (err) {
-                console.log('خطأ في إضافة العضو:', err);
-            }
+        await interaction.update({
+            content: 'اختر المنتج من القائمة المنسدلة بالأسفل:',
+            embeds: [],
+            components: [row]
         });
     }
 
-    // 7️⃣ تنبيه صاحب التكت
-    if (interaction.isButton() && interaction.customId === 'summon_user') {
-        const ticketOwnerId = interaction.channel.topic;
-        if (!ticketOwnerId) return interaction.reply({ content: '❌ لم يتم العثور على صاحب التكت.', ephemeral: true });
-        await interaction.reply({ content: `🔔 <@${ticketOwnerId}>، يا بعد حيي يرجى التواجد بالتكت للضرورة!` });
-    }
+    // 2. اختيار الرتبة أو التصريح من القائمة
+    if (interaction.isStringSelectMenu()) {
+        const [prefix, category, authorId] = interaction.customId.split('_');
+        if (prefix !== 'select') return;
 
-    // 8️⃣ إشعار الإدارة
-    if (interaction.isButton() && interaction.customId === 'summon_staff') {
-        const data = ticketsData.get(interaction.channel.id);
-        const roleToMention = (data && data.category === 'شكوى على إداري') ? HIGHER_STAFF_ROLE_ID : STAFF_ROLE_ID;
-        await interaction.reply({ content: `📢 <@&${roleToMention}>، تم إشعار الإدارة بواسطة <@${interaction.user.id}>!` });
-    }
-
-    // 9️⃣ طلب إغلاق التكت
-    if (interaction.isButton() && interaction.customId === 'close_ticket') {
-        const confirmEmbed = new EmbedBuilder()
-            .setTitle('❓ تأكيد إغلاق التكت')
-            .setDescription('**هل أنت متأكد من إغلاق هذا التكت؟**')
-            .setColor('#E67E22');
-
-        const confirmRow = new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId('confirm_close_ticket').setLabel('✅ تأكيد الإغلاق').setStyle(ButtonStyle.Danger),
-            new ButtonBuilder().setCustomId('cancel_close_ticket').setLabel('❌ إلغاء').setStyle(ButtonStyle.Secondary)
-        );
-
-        await interaction.reply({ embeds: [confirmEmbed], components: [confirmRow], ephemeral: true });
-    }
-
-    // 🔟 إلغاء الإغلاق
-    if (interaction.isButton() && interaction.customId === 'cancel_close_ticket') {
-        await interaction.update({ content: '✅ تم إلغاء عملية إغلاق التكت.', embeds: [], components: [] });
-    }
-
-    // 1️⃣1️⃣ تأكيد الإغلاق الفعلي
-    if (interaction.isButton() && interaction.customId === 'confirm_close_ticket') {
-        const channel = interaction.channel;
-        const data = ticketsData.get(channel.id) || { ownerId: channel.topic || 'غير معروف', category: 'دعم فني', claimedBy: null, addedUsers: [], createdAt: Date.now() };
-
-        await interaction.update({ content: '🔒 جاري إغلاق التكت وحفظ التقرير...', embeds: [], components: [] });
-
-        let messageCount = 0;
-        try {
-            const fetchedMessages = await channel.messages.fetch({ limit: 100 });
-            messageCount = fetchedMessages.size;
-        } catch (e) {
-            messageCount = 1;
+        if (interaction.user.id !== authorId) {
+            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب الأمر فقط.', ephemeral: true });
         }
 
-        const durationMs = Date.now() - data.createdAt;
-        const durationMinutes = Math.max(1, Math.round(durationMs / 60000));
+        const selectedValue = interaction.values[0];
+        const allItems = [...ITEMS.ranks, ...ITEMS.permits];
+        const item = allItems.find(i => i.value === selectedValue);
 
-        const participantsText = [];
-        if (data.claimedBy) {
-            participantsText.push(`👑 — المستلم: <@${data.claimedBy}>`);
-        }
-        participantsText.push(`👤 — صاحب التذكرة: <@${data.ownerId}>`);
-        if (data.addedUsers && data.addedUsers.length > 0) {
-            data.addedUsers.forEach(id => {
-                participantsText.push(`➕ — مشارك: <@${id}>`);
-            });
-        }
+        if (!item) return;
 
-        const claimerText = data.claimedBy ? `<@${data.claimedBy}>` : 'لم تُستلم';
-        const closerText = `<@${interaction.user.id}>`;
+        pendingPurchases.set(interaction.channel.id, {
+            buyerId: interaction.user.id,
+            item: item
+        });
+        savePurchases(pendingPurchases);
 
-        const exactLogEmbed = new EmbedBuilder()
-            .setTitle(`📦 نسخة التذكرة — ${data.category}`)
-            .setDescription(`🔒 انحفظت تلقائياً عند الإغلاق — أغلَقها ${closerText}`)
-            .addFields(
-                { name: '👤 صاحب التذكرة', value: `<@${data.ownerId}>\n\`${data.ownerId}\``, inline: false },
-                { name: '📍 الروم', value: `\`#${channel.name}\``, inline: false },
-                { name: '🙋‍♂️ مستلم التكت', value: claimerText, inline: true },
-                { name: '🔒 أُغلقت بواسطة', value: closerText, inline: true },
-                { name: '💬 الرسائل', value: `${messageCount}`, inline: true },
-                { name: '📎 المرفقات', value: 'ما فيه', inline: true },
-                { name: '⏱️ مدة التذكرة', value: `${durationMinutes} دقيقة`, inline: true },
-                { name: '📌 الحالة', value: 'مغلقة', inline: true },
-                { name: '👥 المشاركين (' + participantsText.length + ')', value: participantsText.join('\n'), inline: false }
-            )
-            .setColor('#2C2F33')
-            .setFooter({ text: `🎫 التذاكر • نسخة من ديسكورد مباشرة | ${new Date().toLocaleString('ar-SA')}` })
-            .setTimestamp();
+        const infoEmbed = new EmbedBuilder()
+            .setColor(CONFIG.EMBED_COLOR)
+            .setTitle(`تفاصيل شراء: ${item.label}`)
+            .setDescription(
+                `**السعر الصافي المطلوب وصوله:** \`${item.priceText}\`\n` +
+                `**روم التحويل:** <#${CONFIG.LOG_CHANNEL_ID}>\n\n` +
+                `انسخ أمر التحويل من الرسالة بالأسفل والصقه في روم التحويل، وسيتم تسليمك الرتبة تلقائياً فور وصول المبلغ.`
+            );
 
-        await sendLog(interaction.guild, null, exactLogEmbed);
+        await interaction.update({
+            content: null,
+            embeds: [infoEmbed],
+            components: []
+        });
 
-        ticketsData.delete(channel.id);
-
-        setTimeout(async () => {
-            try { await channel.delete(); } catch (err) {}
-        }, 3000);
+        await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`);
     }
 });
 
-// 🔑 تسجيل الدخول
-const tokenToUse = process.env.TOKEN;
-if (!tokenToUse) {
-    console.log('[!] خطأ: لم يتم العثور على التوكن!');
-    process.exit(1);
-}
-client.login(tokenToUse);
+client.login(CONFIG.TOKEN);
