@@ -10,9 +10,9 @@ const {
     StringSelectMenuBuilder
 } = require('discord.js');
 
-// التحقق الإلزامي من وجود متغير البيئة TOKEN داخل الخادم
+// تحقق إلزامي من وجود متغير البيئة TOKEN داخل الخادم
 if (!process.env.TOKEN || !process.env.TOKEN.trim()) {
-    console.error('Error: Environment variable TOKEN is required and not set.');
+    console.error('Error: Environment variable TOKEN is required and must be set.');
     process.exit(1);
 }
 
@@ -34,7 +34,11 @@ const CONFIG = {
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474', // روم لوق المشتريات المكتملة
     ADMIN_ROLE_ID: '1545520633939624006', // رتبة الإدارة المسموح لها بأمر -تم
     PROBOT_ID: '282859044593598464', // آيدي بروبوت الرسمي
-    EMBED_COLOR: '#1E1F22' // لون الإيمبد
+    THEME: {
+        PRIMARY: '#111214',
+        SECONDARY: '#1E1F22',
+        SUCCESS: '#18191C'
+    }
 };
 
 // ================= قائمة الرتب والتصاريح =================
@@ -86,21 +90,65 @@ function savePurchases(map) {
 
 const pendingPurchases = loadPurchases();
 
-// دالة إرسال سجل الشراء في روم اللوق
+// ================= بناء الواجهات الفخمة =================
+function buildMainStoreEmbed(guild) {
+    return new EmbedBuilder()
+        .setColor(CONFIG.THEME.PRIMARY)
+        .setAuthor({
+            name: guild?.name ? `${guild.name} — المتجر الرسمي` : 'المتجر الرسمي',
+            iconURL: guild?.iconURL({ dynamic: true }) || undefined
+        })
+        .setTitle('نظام الشراء والتحويل الآلي')
+        .setDescription(
+            'اختر القسم المطلوب للبدء بعملية الشراء:\n' +
+            '────────────────────────────\n' +
+            '• **الرتب الشرائية:** رتب حصرية ومميزات خاصة.\n' +
+            '• **التصاريح:** تصاريح مخصصة ومعدات إضافية.\n' +
+            '────────────────────────────\n' +
+            'سيتم تزويدك بأمر التحويل الجاهز مع الضريبة وتفعيل المنتج تلقائياً فور وصول المبلغ.'
+        )
+        .setFooter({ text: 'نظام التحقق الآلي • التسليم الفوري' })
+        .setTimestamp();
+}
+
+function buildCategoryButtons(userId) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`cat_ranks_${userId}`)
+            .setLabel('الرتب الشرائية')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId(`cat_permits_${userId}`)
+            .setLabel('التصاريح')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId(`cancel_flow_${userId}`)
+            .setLabel('إلغاء')
+            .setStyle(ButtonStyle.Danger)
+    );
+}
+
+// ================= إرسال سجل الشراء في روم اللوق =================
 async function sendPurchaseLog(guild, buyerId, item, ticketChannel, methodText) {
     const logChannel = await guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
     if (!logChannel) return;
 
     const logEmbed = new EmbedBuilder()
-        .setColor(CONFIG.EMBED_COLOR)
+        .setColor(CONFIG.THEME.PRIMARY)
+        .setAuthor({
+            name: guild.name,
+            iconURL: guild.iconURL({ dynamic: true }) || undefined
+        })
         .setTitle('سجل عملية شراء مكتملة')
+        .setDescription('تم تأكيد الدفع وتسليم المنتج بنجاح.')
         .addFields(
-            { name: 'المشتري', value: `<@${buyerId}>`, inline: true },
-            { name: 'المنتج / الرتبة', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
+            { name: 'المشتري', value: `<@${buyerId}>\n\`${buyerId}\``, inline: true },
+            { name: 'المنتج / الرتبة', value: `${item.label}\n<@&${item.roleId}>`, inline: true },
             { name: 'السعر', value: `\`${item.priceText}\``, inline: true },
             { name: 'حالة التسليم', value: `تم التسليم (${methodText})`, inline: true },
-            { name: 'التكت', value: `<#${ticketChannel.id}> (\`${ticketChannel.name}\`)`, inline: true }
+            { name: 'التكت', value: `<#${ticketChannel.id}>\n\`${ticketChannel.name}\` (\`${ticketChannel.id}\`)`, inline: true }
         )
+        .setFooter({ text: 'سجل المشتريات المعتمد' })
         .setTimestamp();
 
     await logChannel.send({ embeds: [logEmbed] }).catch(console.error);
@@ -110,8 +158,9 @@ client.once('ready', () => {
     console.log(`Logged in as ${client.user.tag}`);
 });
 
-// ================= أوامر الشات (-شراء / -تحويل / -تم) =================
+// ================= أوامر الشات (-شراء / -تحويل / -تم / -طلب / -الغاء) =================
 client.on('messageCreate', async (message) => {
+    if (!message.guild) return;
     if (message.author.bot && message.author.id !== CONFIG.PROBOT_ID) return;
 
     // 1. مراقبة روم التحويلات للتأكد من الدفع التلقائي
@@ -137,14 +186,19 @@ client.on('messageCreate', async (message) => {
                     savePurchases(pendingPurchases);
 
                     const successEmbed = new EmbedBuilder()
-                        .setColor('#2B2D31')
-                        .setTitle('اكتملت عملية الشراء بنجاح')
+                        .setColor(CONFIG.THEME.SUCCESS)
+                        .setTitle('تم إتمام الشراء وتسليم المنتج')
                         .setDescription(
-                            `**المشتري:** <@${purchase.buyerId}>\n` +
-                            `**المنتج:** ${purchase.item.label}\n` +
-                            `**المبلغ المستلم:** \`$${transferredAmount.toLocaleString()}\`\n` +
-                            `**الحالة:** تم تسليم الرتبة تلقائياً.`
-                        );
+                            'تم التحقق من التحويل بنجاح وتفعيل الرتبة مباشرة.\n' +
+                            '────────────────────────────'
+                        )
+                        .addFields(
+                            { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
+                            { name: 'المنتج', value: `${purchase.item.label} (<@&${purchase.item.roleId}>)`, inline: true },
+                            { name: 'المبلغ المستلم', value: `\`$${transferredAmount.toLocaleString()}\``, inline: true }
+                        )
+                        .setFooter({ text: 'التسليم الآلي مكتمل' })
+                        .setTimestamp();
 
                     await ticketChannel.send({ content: '-تم', embeds: [successEmbed] });
                     await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, ticketChannel, 'تلقائي');
@@ -161,26 +215,52 @@ client.on('messageCreate', async (message) => {
 
     // 2. أمر -شراء أو -تحويل
     if (command === 'شراء' || command === 'تحويل') {
-        const embed = new EmbedBuilder()
-            .setColor(CONFIG.EMBED_COLOR)
-            .setTitle('نظام المتجر والتحويل الآلي')
-            .setDescription('اختر القسم المطلوب من الأزرار أدناه لعرض القائمة والأسعار.');
-
-        const row = new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId(`cat_ranks_${message.author.id}`)
-                .setLabel('الرتب الشرائية')
-                .setStyle(ButtonStyle.Secondary),
-            new ButtonBuilder()
-                .setCustomId(`cat_permits_${message.author.id}`)
-                .setLabel('التصاريح')
-                .setStyle(ButtonStyle.Secondary)
-        );
-
-        await message.reply({ embeds: [embed], components: [row] });
+        await message.reply({
+            embeds: [buildMainStoreEmbed(message.guild)],
+            components: [buildCategoryButtons(message.author.id)]
+        });
     }
 
-    // 3. أمر -تم (يدوي للإدارة في حال الحاجة)
+    // 3. أمر -طلب لعرض الطلب المعلق الحالي في التكت
+    if (command === 'طلب') {
+        const purchase = pendingPurchases.get(message.channel.id);
+        if (!purchase) {
+            return message.reply({ content: 'لا يوجد طلب شراء معلق في هذا التكت حالياً.' });
+        }
+
+        const statusEmbed = new EmbedBuilder()
+            .setColor(CONFIG.THEME.SECONDARY)
+            .setTitle('حالة الطلب المعلق الحالي')
+            .addFields(
+                { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
+                { name: 'المنتج', value: purchase.item.label, inline: true },
+                { name: 'السعر', value: `\`${purchase.item.priceText}\``, inline: true },
+                { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true }
+            )
+            .setFooter({ text: 'بانتظار التحويل أو تأكيد الإدارة' });
+
+        await message.reply({ embeds: [statusEmbed] });
+    }
+
+    // 4. أمر -الغاء لإلغاء الطلب المعلق في التكت
+    if (command === 'الغاء' || command === 'إلغاء') {
+        const purchase = pendingPurchases.get(message.channel.id);
+        if (!purchase) {
+            return message.reply({ content: 'لا يوجد طلب شراء معلق لإلغائه في هذا التكت.' });
+        }
+
+        const isAdmin = message.member.roles.cache.has(CONFIG.ADMIN_ROLE_ID);
+        if (message.author.id !== purchase.buyerId && !isAdmin) {
+            return message.reply({ content: 'يمكن لصاحب الطلب أو الإدارة فقط إلغاء هذا الطلب.' });
+        }
+
+        pendingPurchases.delete(message.channel.id);
+        savePurchases(pendingPurchases);
+
+        await message.reply({ content: `تم إلغاء طلب شراء **${purchase.item.label}** بنجاح.` });
+    }
+
+    // 5. أمر -تم (يدوي للإدارة في حال الحاجة)
     if (command === 'تم') {
         if (!message.member.roles.cache.has(CONFIG.ADMIN_ROLE_ID)) {
             return message.reply({ content: 'هذا الأمر مخصص لطاقم الإدارة فقط.' });
@@ -200,7 +280,18 @@ client.on('messageCreate', async (message) => {
             .then(async () => {
                 pendingPurchases.delete(message.channel.id);
                 savePurchases(pendingPurchases);
-                await message.channel.send(`تم تسليم **${purchase.item.label}** للعضو <@${purchase.buyerId}> بنجاح.`);
+
+                const manualEmbed = new EmbedBuilder()
+                    .setColor(CONFIG.THEME.SUCCESS)
+                    .setTitle('تم تأكيد التسليم يدوياً')
+                    .addFields(
+                        { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
+                        { name: 'المنتج', value: `${purchase.item.label} (<@&${purchase.item.roleId}>)`, inline: true },
+                        { name: 'بواسطة الإداري', value: `<@${message.author.id}>`, inline: true }
+                    )
+                    .setTimestamp();
+
+                await message.channel.send({ embeds: [manualEmbed] });
                 await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, message.channel, `يدوي بواسطة <@${message.author.id}>`);
             })
             .catch(() => {
@@ -211,41 +302,83 @@ client.on('messageCreate', async (message) => {
 
 // ================= التفاعل مع الأزرار والقوائم =================
 client.on('interactionCreate', async (interaction) => {
-    // 1. اختيار القسم (رتب شرائية أو تصاريح)
+    if (!interaction.guild) return;
+
+    // 1. الأزرار (اختيار القسم أو الإلغاء أو الرجوع)
     if (interaction.isButton()) {
-        const [prefix, category, authorId] = interaction.customId.split('_');
-        if (prefix !== 'cat') return;
+        const parts = interaction.customId.split('_');
+        const action = parts[0];
+        const authorId = parts[parts.length - 1];
 
         if (interaction.user.id !== authorId) {
             return interaction.reply({ content: 'هذه القائمة خاصة بصاحب الأمر فقط.', ephemeral: true });
         }
 
-        const selectedList = category === 'ranks' ? ITEMS.ranks : ITEMS.permits;
-        const placeholderText = category === 'ranks' ? 'اختر الرتبة الشرائية...' : 'اختر التصريح المطلوب...';
+        if (action === 'cancel' && parts[1] === 'flow') {
+            return interaction.update({
+                content: 'تم إغلاق قائمة الشراء.',
+                embeds: [],
+                components: []
+            });
+        }
 
-        const selectMenu = new StringSelectMenuBuilder()
-            .setCustomId(`select_${category}_${authorId}`)
-            .setPlaceholder(placeholderText)
-            .addOptions(
-                selectedList.map(item => ({
-                    label: item.label,
-                    description: `السعر: ${item.priceText}`,
-                    value: item.value
-                }))
+        if (action === 'back' && parts[1] === 'main') {
+            return interaction.update({
+                content: null,
+                embeds: [buildMainStoreEmbed(interaction.guild)],
+                components: [buildCategoryButtons(authorId)]
+            });
+        }
+
+        if (action === 'cat') {
+            const category = parts[1];
+            const selectedList = category === 'ranks' ? ITEMS.ranks : ITEMS.permits;
+            const sectionTitle = category === 'ranks' ? 'قائمة الرتب الشرائية' : 'قائمة التصاريح';
+            const placeholderText = category === 'ranks' ? 'اختر الرتبة الشرائية المطلوبة...' : 'اختر التصريح المطلوب...';
+
+            const listEmbed = new EmbedBuilder()
+                .setColor(CONFIG.THEME.SECONDARY)
+                .setTitle(sectionTitle)
+                .setDescription(
+                    selectedList
+                        .map((item, idx) => `**${idx + 1}. ${item.label}** — السعر: \`${item.priceText}\``)
+                        .join('\n')
+                )
+                .setFooter({ text: 'اختر العنصر من القائمة المنسدلة بالأسفل' });
+
+            const selectMenu = new StringSelectMenuBuilder()
+                .setCustomId(`select_${category}_${authorId}`)
+                .setPlaceholder(placeholderText)
+                .addOptions(
+                    selectedList.map(item => ({
+                        label: item.label,
+                        description: `السعر: ${item.priceText}`,
+                        value: item.value
+                    }))
+                );
+
+            const menuRow = new ActionRowBuilder().addComponents(selectMenu);
+            const navRow = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`back_main_${authorId}`)
+                    .setLabel('رجوع')
+                    .setStyle(ButtonStyle.Secondary)
             );
 
-        const row = new ActionRowBuilder().addComponents(selectMenu);
-
-        await interaction.update({
-            content: 'اختر المنتج من القائمة المنسدلة بالأسفل:',
-            embeds: [],
-            components: [row]
-        });
+            await interaction.update({
+                content: null,
+                embeds: [listEmbed],
+                components: [menuRow, navRow]
+            });
+        }
     }
 
     // 2. اختيار الرتبة أو التصريح من القائمة
     if (interaction.isStringSelectMenu()) {
-        const [prefix, category, authorId] = interaction.customId.split('_');
+        const parts = interaction.customId.split('_');
+        const prefix = parts[0];
+        const authorId = parts[parts.length - 1];
+
         if (prefix !== 'select') return;
 
         if (interaction.user.id !== authorId) {
@@ -265,13 +398,23 @@ client.on('interactionCreate', async (interaction) => {
         savePurchases(pendingPurchases);
 
         const infoEmbed = new EmbedBuilder()
-            .setColor(CONFIG.EMBED_COLOR)
-            .setTitle(`تفاصيل شراء: ${item.label}`)
+            .setColor(CONFIG.THEME.PRIMARY)
+            .setTitle(`فاتورة شراء — ${item.label}`)
             .setDescription(
-                `**السعر الصافي المطلوب وصوله:** \`${item.priceText}\`\n` +
-                `**روم التحويل:** <#${CONFIG.LOG_CHANNEL_ID}>\n\n` +
-                `انسخ أمر التحويل من الرسالة بالأسفل والصقه في روم التحويل، وسيتم تسليمك الرتبة تلقائياً فور وصول المبلغ.`
-            );
+                'تم تسجيل طلبك بنجاح، اتبع الخطوات التالية لإتمام الشراء:\n' +
+                '────────────────────────────'
+            )
+            .addFields(
+                { name: 'المنتج المختار', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
+                { name: 'السعر المطلوب', value: `\`${item.priceText}\``, inline: true },
+                { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true },
+                {
+                    name: 'خطوات التنفيذ',
+                    value: '1. انسخ أمر التحويل المرسل في الرسالة التالية.\n2. ألصقه في روم التحويل المحدد.\n3. سيتم تسليم الرتبة تلقائياً فور وصول التحويل.'
+                }
+            )
+            .setFooter({ text: 'سيتم التسليم تلقائياً بعد مطابقة التحويل' })
+            .setTimestamp();
 
         await interaction.update({
             content: null,
