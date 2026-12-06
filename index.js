@@ -49,10 +49,10 @@ const BUNDLE_PERMIT_IDS = {
 };
 
 const SELECTABLE_RANK_PERMITS = [
-    { label: 'تصريح تعديل اكثر', value: 'perm_mod', roleId: BUNDLE_PERMIT_IDS.mod },
-    { label: 'تصريح نيكل', value: 'perm_nickel', roleId: BUNDLE_PERMIT_IDS.nickel },
-    { label: 'تصريح تجاليد', value: 'perm_wraps', roleId: BUNDLE_PERMIT_IDS.wraps },
-    { label: 'تصريح فك لوح', value: 'perm_plates', roleId: BUNDLE_PERMIT_IDS.plates }
+    { key: 'mod', label: 'تصريح تعديل اكثر', shortLabel: 'تعديل اكثر', value: 'perm_mod', roleId: BUNDLE_PERMIT_IDS.mod },
+    { key: 'nickel', label: 'تصريح نيكل', shortLabel: 'نيكل', value: 'perm_nickel', roleId: BUNDLE_PERMIT_IDS.nickel },
+    { key: 'wraps', label: 'تصريح تجاليد', shortLabel: 'تجاليد', value: 'perm_wraps', roleId: BUNDLE_PERMIT_IDS.wraps },
+    { key: 'plates', label: 'تصريح فك لوح', shortLabel: 'فك لوح', value: 'perm_plates', roleId: BUNDLE_PERMIT_IDS.plates }
 ];
 
 const ALL_FOUR_PERMIT_ROLE_IDS = Object.values(BUNDLE_PERMIT_IDS);
@@ -153,6 +153,12 @@ const pendingPurchases = loadPurchases();
 const ticketOwners = new Map();
 const ticketTimers = new Map();
 const pendingWelcomeChannels = new Map();
+// تخزين التصاريح المحددة مؤقتاً: key = `${channelId}_${userId}_${rankValue}` -> Set<permitKey>
+const draftPermitSelections = new Map();
+
+function getDraftKey(channelId, userId, rankValue) {
+    return `${channelId}_${userId}_${rankValue}`;
+}
 
 function clearTicketTimer(channelId) {
     const timer = ticketTimers.get(channelId);
@@ -260,6 +266,47 @@ function getPermitLabelsByIds(roleIds = []) {
         const found = SELECTABLE_RANK_PERMITS.find((p) => p.roleId === id);
         return found ? `${found.label} (<@&${id}>)` : `<@&${id}>`;
     });
+}
+
+function buildPermitPickerView(rankItem, selectedSet, authorId) {
+    const selectedArr = Array.from(selectedSet);
+    const chosenText = selectedArr.length > 0
+        ? selectedArr.map((k) => SELECTABLE_RANK_PERMITS.find((p) => p.key === k)?.label).filter(Boolean).join('، ')
+        : 'لم يتم تحديد أي تصريح بعد';
+
+    const embed = new EmbedBuilder()
+        .setColor(CONFIG.THEME.SECONDARY)
+        .setTitle(`اختيار التصاريح — ${rankItem.label}`)
+        .setDescription(
+            `اضغط على الأزرار لاختيار **${rankItem.chooseCount}** تصاريح، ثم اضغط **تأكيد الطلب**:\n` +
+            '────────────────────────────\n' +
+            `**المحدد حالياً (${selectedArr.length}/${rankItem.chooseCount}):** ${chosenText}`
+        )
+        .setFooter({ text: `المطلوب تحديد ${rankItem.chooseCount} تصاريح بالضبط` });
+
+    const toggleRow = new ActionRowBuilder().addComponents(
+        SELECTABLE_RANK_PERMITS.map((p) => {
+            const isPicked = selectedSet.has(p.key);
+            return new ButtonBuilder()
+                .setCustomId(`ptoggle_${rankItem.value}_${p.key}_${authorId}`)
+                .setLabel(`${isPicked ? '✓ ' : ''}${p.shortLabel}`)
+                .setStyle(isPicked ? ButtonStyle.Success : ButtonStyle.Secondary);
+        })
+    );
+
+    const actionRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`pconfirm_${rankItem.value}_${authorId}`)
+            .setLabel('تأكيد الطلب')
+            .setStyle(ButtonStyle.Primary)
+            .setDisabled(selectedArr.length !== rankItem.chooseCount),
+        new ButtonBuilder()
+            .setCustomId(`cat_ranks_${authorId}`)
+            .setLabel('رجوع للرتب')
+            .setStyle(ButtonStyle.Secondary)
+    );
+
+    return { embeds: [embed], components: [toggleRow, actionRow] };
 }
 
 function buildInvoiceEmbed(item, selectedPermits) {
@@ -528,8 +575,6 @@ client.on('messageCreate', async (message) => {
 client.on('interactionCreate', async (interaction) => {
     if (!interaction.guild) return;
 
-    console.log(`[Interaction] ${interaction.customId || interaction.type} by ${interaction.user.id}`);
-
     try {
         if (interaction.isButton()) {
             const parts = interaction.customId.split('_');
@@ -607,6 +652,78 @@ client.on('interactionCreate', async (interaction) => {
                 });
                 ticketOwners.set(interaction.channel.id, interaction.user.id);
                 startInactivityTimer(interaction.channel.id, interaction.user.id);
+                return;
+            }
+
+            // تبديل اختيار تصريح (ptoggle_<rankValue>_<permitKey>_<authorId>)
+            if (action === 'ptoggle') {
+                const rankValue = `${parts[1]}_${parts[2]}`;
+                const permitKey = parts[3];
+                const rankItem = ITEMS.ranks.find((r) => r.value === rankValue);
+                if (!rankItem) return;
+
+                const draftKey = getDraftKey(interaction.channel.id, interaction.user.id, rankValue);
+                const currentSet = draftPermitSelections.get(draftKey) || new Set();
+
+                if (currentSet.has(permitKey)) {
+                    currentSet.delete(permitKey);
+                } else {
+                    if (currentSet.size >= rankItem.chooseCount) {
+                        return interaction.reply({
+                            content: `يمكنك اختيار ${rankItem.chooseCount} تصاريح فقط لهذه الرتبة. ألغِ تحديد تصريح أولاً.`,
+                            ephemeral: true
+                        });
+                    }
+                    currentSet.add(permitKey);
+                }
+
+                draftPermitSelections.set(draftKey, currentSet);
+
+                await interaction.update(buildPermitPickerView(rankItem, currentSet, interaction.user.id));
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
+                return;
+            }
+
+            // تأكيد اختيار التصاريح وإرسال الفاتورة (pconfirm_<rankValue>_<authorId>)
+            if (action === 'pconfirm') {
+                const rankValue = `${parts[1]}_${parts[2]}`;
+                const rankItem = ITEMS.ranks.find((r) => r.value === rankValue);
+                if (!rankItem) return;
+
+                const draftKey = getDraftKey(interaction.channel.id, interaction.user.id, rankValue);
+                const currentSet = draftPermitSelections.get(draftKey) || new Set();
+
+                if (currentSet.size !== rankItem.chooseCount) {
+                    return interaction.reply({
+                        content: `يجب اختيار ${rankItem.chooseCount} تصاريح بالضبط قبل التأكيد.`,
+                        ephemeral: true
+                    });
+                }
+
+                const chosenPermitRoleIds = Array.from(currentSet)
+                    .map((key) => SELECTABLE_RANK_PERMITS.find((p) => p.key === key)?.roleId)
+                    .filter(Boolean);
+
+                draftPermitSelections.delete(draftKey);
+
+                await interaction.update({
+                    content: null,
+                    embeds: [buildInvoiceEmbed(rankItem, chosenPermitRoleIds)],
+                    components: []
+                });
+
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
+
+                pendingPurchases.set(interaction.channel.id, {
+                    buyerId: interaction.user.id,
+                    item: rankItem,
+                    selectedPermits: chosenPermitRoleIds
+                });
+                savePurchases(pendingPurchases);
+
+                await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${rankItem.priceText} with tax`).catch(console.error);
             }
         }
 
@@ -622,45 +739,15 @@ client.on('interactionCreate', async (interaction) => {
             if (prefix === 'select') {
                 const selectedValue = interaction.values[0];
                 const allItems = [...ITEMS.ranks, ...ITEMS.permits];
-                const item = allItems.find(i => i.value === selectedValue);
+                const item = allItems.find((i) => i.value === selectedValue);
                 if (!item) return;
 
                 if (item.chooseCount && item.chooseCount > 0) {
-                    const pickEmbed = new EmbedBuilder()
-                        .setColor(CONFIG.THEME.SECONDARY)
-                        .setTitle(`اختيار التصاريح — ${item.label}`)
-                        .setDescription(
-                            `اختر **${item.chooseCount}** تصاريح من القائمة بالأسفل ليتم تسليمها لك مع الرتبة:\n` +
-                            '────────────────────────────\n' +
-                            SELECTABLE_RANK_PERMITS.map((p, i) => `• **${i + 1}. ${p.label}**`).join('\n')
-                        )
-                        .setFooter({ text: `المطلوب تحديد ${item.chooseCount} خيارات بالضبط` });
+                    const draftKey = getDraftKey(interaction.channel.id, interaction.user.id, item.value);
+                    const emptySet = new Set();
+                    draftPermitSelections.set(draftKey, emptySet);
 
-                    const permitMenu = new StringSelectMenuBuilder()
-                        .setCustomId(`pickpermits_${item.value}_${authorId}`)
-                        .setPlaceholder(`اختر ${item.chooseCount} تصاريح...`)
-                        .setMinValues(item.chooseCount)
-                        .setMaxValues(item.chooseCount)
-                        .addOptions(
-                            SELECTABLE_RANK_PERMITS.map(p => ({
-                                label: p.label,
-                                value: p.value
-                            }))
-                        );
-
-                    const menuRow = new ActionRowBuilder().addComponents(permitMenu);
-                    const navRow = new ActionRowBuilder().addComponents(
-                        new ButtonBuilder()
-                            .setCustomId(`cat_ranks_${authorId}`)
-                            .setLabel('رجوع للرتب')
-                            .setStyle(ButtonStyle.Secondary)
-                    );
-
-                    await interaction.update({
-                        content: null,
-                        embeds: [pickEmbed],
-                        components: [menuRow, navRow]
-                    });
+                    await interaction.update(buildPermitPickerView(item, emptySet, authorId));
                     ticketOwners.set(interaction.channel.id, interaction.user.id);
                     startInactivityTimer(interaction.channel.id, interaction.user.id);
                     return;
@@ -684,34 +771,6 @@ client.on('interactionCreate', async (interaction) => {
                 savePurchases(pendingPurchases);
 
                 await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`).catch(console.error);
-            }
-
-            if (prefix === 'pickpermits') {
-                const rankValue = parts[1];
-                const rankItem = ITEMS.ranks.find(r => r.value === rankValue);
-                if (!rankItem) return;
-
-                const chosenPermitRoleIds = interaction.values
-                    .map(val => SELECTABLE_RANK_PERMITS.find(p => p.value === val)?.roleId)
-                    .filter(Boolean);
-
-                await interaction.update({
-                    content: null,
-                    embeds: [buildInvoiceEmbed(rankItem, chosenPermitRoleIds)],
-                    components: []
-                });
-
-                ticketOwners.set(interaction.channel.id, interaction.user.id);
-                startInactivityTimer(interaction.channel.id, interaction.user.id);
-
-                pendingPurchases.set(interaction.channel.id, {
-                    buyerId: interaction.user.id,
-                    item: rankItem,
-                    selectedPermits: chosenPermitRoleIds
-                });
-                savePurchases(pendingPurchases);
-
-                await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${rankItem.priceText} with tax`).catch(console.error);
             }
         }
     } catch (err) {
