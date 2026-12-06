@@ -325,7 +325,6 @@ client.on('channelCreate', async (channel) => {
     if (channel.type !== ChannelType.GuildText) return;
     if (channel.parentId !== CONFIG.TICKET_CATEGORY_ID) return;
 
-    // ننتظر 1.2 ثانية حتى يرسل بوت التذاكر رسالته الأولى الممنشنة للعضو
     const fallbackTimeout = setTimeout(async () => {
         pendingWelcomeChannels.delete(channel.id);
 
@@ -350,7 +349,6 @@ client.on('channelCreate', async (channel) => {
 client.once('ready', () => {
     console.log(`Logged in as ${client.user.tag}`);
 
-    // إعادة جدولة التايمرات للطلبات المعلقة بعد إعادة تشغيل البوت
     for (const [channelId, purchase] of pendingPurchases.entries()) {
         startInactivityTimer(channelId, purchase.buyerId);
     }
@@ -360,7 +358,6 @@ client.once('ready', () => {
 client.on('messageCreate', async (message) => {
     if (!message.guild) return;
 
-    // التقاط صاحب التكت من رسالة بوت التذاكر داخل الكاتجوري
     if (
         message.author.bot &&
         message.author.id !== client.user.id &&
@@ -516,6 +513,10 @@ client.on('messageCreate', async (message) => {
 
 // ================= إرسال فاتورة الشراء وأمر التحويل =================
 async function sendTransferInvoice(interaction, item, selectedPermits) {
+    if (!interaction.deferred && !interaction.replied) {
+        await interaction.deferUpdate().catch(() => {});
+    }
+
     ticketOwners.set(interaction.channel.id, interaction.user.id);
     startInactivityTimer(interaction.channel.id, interaction.user.id);
 
@@ -550,169 +551,175 @@ async function sendTransferInvoice(interaction, item, selectedPermits) {
         .setFooter({ text: 'سيتم التسليم تلقائياً بعد مطابقة التحويل' })
         .setTimestamp();
 
-    await interaction.update({
+    await interaction.editReply({
         content: null,
         embeds: [infoEmbed],
         components: []
-    });
+    }).catch(console.error);
 
-    await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`);
+    await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`).catch(console.error);
 }
 
 // ================= التفاعل مع الأزرار والقوائم =================
 client.on('interactionCreate', async (interaction) => {
     if (!interaction.guild) return;
 
-    // 1. الأزرار (اختيار القسم أو الإلغاء أو الرجوع)
-    if (interaction.isButton()) {
-        const parts = interaction.customId.split('_');
-        const action = parts[0];
-        const authorId = parts[parts.length - 1];
+    try {
+        // 1. الأزرار (اختيار القسم أو الإلغاء أو الرجوع)
+        if (interaction.isButton()) {
+            const parts = interaction.customId.split('_');
+            const action = parts[0];
+            const authorId = parts[parts.length - 1];
 
-        if (authorId !== 'any' && interaction.user.id !== authorId) {
-            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التكت فقط.', ephemeral: true });
-        }
+            if (authorId !== 'any' && interaction.user.id !== authorId) {
+                return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التكت فقط.', ephemeral: true });
+            }
 
-        ticketOwners.set(interaction.channel.id, interaction.user.id);
-        startInactivityTimer(interaction.channel.id, interaction.user.id);
+            ticketOwners.set(interaction.channel.id, interaction.user.id);
+            startInactivityTimer(interaction.channel.id, interaction.user.id);
 
-        if (action === 'cancel' && parts[1] === 'flow') {
-            return interaction.update({
-                content: 'تم إغلاق قائمة الشراء.',
-                embeds: [],
-                components: []
-            });
-        }
-
-        if (action === 'back' && parts[1] === 'main') {
-            return interaction.update({
-                content: null,
-                embeds: [buildMainStoreEmbed(interaction.guild, interaction.user.id)],
-                components: [buildCategoryButtons(interaction.user.id)]
-            });
-        }
-
-        if (action === 'cat') {
-            const category = parts[1];
-            const selectedList = category === 'ranks' ? ITEMS.ranks : ITEMS.permits;
-            const sectionTitle = category === 'ranks' ? 'قائمة الرتب الشرائية' : 'قائمة التصاريح';
-            const placeholderText = category === 'ranks' ? 'اختر الرتبة الشرائية المطلوبة...' : 'اختر التصريح المطلوب...';
-
-            const listEmbed = new EmbedBuilder()
-                .setColor(CONFIG.THEME.SECONDARY)
-                .setTitle(sectionTitle)
-                .setDescription(
-                    selectedList
-                        .map((item, idx) => {
-                            const extra = item.perkSummary ? `\n  └ *${item.perkSummary}*` : '';
-                            return `**${idx + 1}. ${item.label}** — السعر: \`${item.priceText}\`${extra}`;
-                        })
-                        .join('\n')
-                )
-                .setFooter({ text: 'اختر العنصر من القائمة المنسدلة بالأسفل' });
-
-            const selectMenu = new StringSelectMenuBuilder()
-                .setCustomId(`select_${category}_${interaction.user.id}`)
-                .setPlaceholder(placeholderText)
-                .addOptions(
-                    selectedList.map(item => ({
-                        label: item.label,
-                        description: `السعر: ${item.priceText}`,
-                        value: item.value
-                    }))
-                );
-
-            const menuRow = new ActionRowBuilder().addComponents(selectMenu);
-            const navRow = new ActionRowBuilder().addComponents(
-                new ButtonBuilder()
-                    .setCustomId(`back_main_${interaction.user.id}`)
-                    .setLabel('رجوع')
-                    .setStyle(ButtonStyle.Secondary)
-            );
-
-            await interaction.update({
-                content: null,
-                embeds: [listEmbed],
-                components: [menuRow, navRow]
-            });
-        }
-    }
-
-    // 2. القوائم المنسدلة
-    if (interaction.isStringSelectMenu()) {
-        const parts = interaction.customId.split('_');
-        const prefix = parts[0];
-        const authorId = parts[parts.length - 1];
-
-        if (interaction.user.id !== authorId) {
-            return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التكت فقط.', ephemeral: true });
-        }
-
-        ticketOwners.set(interaction.channel.id, interaction.user.id);
-        startInactivityTimer(interaction.channel.id, interaction.user.id);
-
-        // أ) اختيار رتبة أو تصريح من القائمة الرئيسية للقسم
-        if (prefix === 'select') {
-            const selectedValue = interaction.values[0];
-            const allItems = [...ITEMS.ranks, ...ITEMS.permits];
-            const item = allItems.find(i => i.value === selectedValue);
-
-            if (!item) return;
-
-            if (item.chooseCount && item.chooseCount > 0) {
-                const pickEmbed = new EmbedBuilder()
-                    .setColor(CONFIG.THEME.SECONDARY)
-                    .setTitle(`اختيار التصاريح — ${item.label}`)
-                    .setDescription(
-                        `اختر **${item.chooseCount}** تصاريح من القائمة بالأسفل ليتم تسليمها لك مع الرتبة:\n` +
-                        '────────────────────────────\n' +
-                        SELECTABLE_RANK_PERMITS.map((p, i) => `• **${i + 1}. ${p.label}**`).join('\n')
-                    )
-                    .setFooter({ text: `المطلوب تحديد ${item.chooseCount} خيارات بالضبط` });
-
-                const permitMenu = new StringSelectMenuBuilder()
-                    .setCustomId(`pickpermits_${item.value}_${authorId}`)
-                    .setPlaceholder(`اختر ${item.chooseCount} تصاريح...`)
-                    .setMinValues(item.chooseCount)
-                    .setMaxValues(item.chooseCount)
-                    .addOptions(
-                        SELECTABLE_RANK_PERMITS.map(p => ({
-                            label: p.label,
-                            value: p.value
-                        }))
-                    );
-
-                const menuRow = new ActionRowBuilder().addComponents(permitMenu);
-                const navRow = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder()
-                        .setCustomId(`cat_ranks_${authorId}`)
-                        .setLabel('رجوع للرتب')
-                        .setStyle(ButtonStyle.Secondary)
-                );
-
+            if (action === 'cancel' && parts[1] === 'flow') {
                 return interaction.update({
-                    content: null,
-                    embeds: [pickEmbed],
-                    components: [menuRow, navRow]
+                    content: 'تم إغلاق قائمة الشراء.',
+                    embeds: [],
+                    components: []
                 });
             }
 
-            const autoPermits = item.autoPermits || [];
-            await sendTransferInvoice(interaction, item, autoPermits);
+            if (action === 'back' && parts[1] === 'main') {
+                return interaction.update({
+                    content: null,
+                    embeds: [buildMainStoreEmbed(interaction.guild, interaction.user.id)],
+                    components: [buildCategoryButtons(interaction.user.id)]
+                });
+            }
+
+            if (action === 'cat') {
+                const category = parts[1];
+                const selectedList = category === 'ranks' ? ITEMS.ranks : ITEMS.permits;
+                const sectionTitle = category === 'ranks' ? 'قائمة الرتب الشرائية' : 'قائمة التصاريح';
+                const placeholderText = category === 'ranks' ? 'اختر الرتبة الشرائية المطلوبة...' : 'اختر التصريح المطلوب...';
+
+                const listEmbed = new EmbedBuilder()
+                    .setColor(CONFIG.THEME.SECONDARY)
+                    .setTitle(sectionTitle)
+                    .setDescription(
+                        selectedList
+                            .map((item, idx) => {
+                                const extra = item.perkSummary ? `\n  └ *${item.perkSummary}*` : '';
+                                return `**${idx + 1}. ${item.label}** — السعر: \`${item.priceText}\`${extra}`;
+                            })
+                            .join('\n')
+                    )
+                    .setFooter({ text: 'اختر العنصر من القائمة المنسدلة بالأسفل' });
+
+                const selectMenu = new StringSelectMenuBuilder()
+                    .setCustomId(`select_${category}_${interaction.user.id}`)
+                    .setPlaceholder(placeholderText)
+                    .addOptions(
+                        selectedList.map(item => ({
+                            label: item.label,
+                            description: `السعر: ${item.priceText}`,
+                            value: item.value
+                        }))
+                    );
+
+                const menuRow = new ActionRowBuilder().addComponents(selectMenu);
+                const navRow = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder()
+                        .setCustomId(`back_main_${interaction.user.id}`)
+                        .setLabel('رجوع')
+                        .setStyle(ButtonStyle.Secondary)
+                );
+
+                await interaction.update({
+                    content: null,
+                    embeds: [listEmbed],
+                    components: [menuRow, navRow]
+                });
+            }
         }
 
-        // ب) تأكيد اختيار التصاريح لرتبة بلاك كينج أو بلاتنيوم قبل إرسال أمر التحويل
-        if (prefix === 'pickpermits') {
-            const rankValue = parts[1];
-            const rankItem = ITEMS.ranks.find(r => r.value === rankValue);
-            if (!rankItem) return;
+        // 2. القوائم المنسدلة
+        if (interaction.isStringSelectMenu()) {
+            const parts = interaction.customId.split('_');
+            const prefix = parts[0];
+            const authorId = parts[parts.length - 1];
 
-            const chosenPermitRoleIds = interaction.values
-                .map(val => SELECTABLE_RANK_PERMITS.find(p => p.value === val)?.roleId)
-                .filter(Boolean);
+            if (interaction.user.id !== authorId) {
+                return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التكت فقط.', ephemeral: true });
+            }
 
-            await sendTransferInvoice(interaction, rankItem, chosenPermitRoleIds);
+            ticketOwners.set(interaction.channel.id, interaction.user.id);
+            startInactivityTimer(interaction.channel.id, interaction.user.id);
+
+            // أ) اختيار رتبة أو تصريح من القائمة الرئيسية للقسم
+            if (prefix === 'select') {
+                const selectedValue = interaction.values[0];
+                const allItems = [...ITEMS.ranks, ...ITEMS.permits];
+                const item = allItems.find(i => i.value === selectedValue);
+
+                if (!item) return;
+
+                if (item.chooseCount && item.chooseCount > 0) {
+                    const pickEmbed = new EmbedBuilder()
+                        .setColor(CONFIG.THEME.SECONDARY)
+                        .setTitle(`اختيار التصاريح — ${item.label}`)
+                        .setDescription(
+                            `اختر **${item.chooseCount}** تصاريح من القائمة بالأسفل ليتم تسليمها لك مع الرتبة:\n` +
+                            '────────────────────────────\n' +
+                            SELECTABLE_RANK_PERMITS.map((p, i) => `• **${i + 1}. ${p.label}**`).join('\n')
+                        )
+                        .setFooter({ text: `المطلوب تحديد ${item.chooseCount} خيارات بالضبط` });
+
+                    const permitMenu = new StringSelectMenuBuilder()
+                        .setCustomId(`pickpermits_${item.value}_${authorId}`)
+                        .setPlaceholder(`اختر ${item.chooseCount} تصاريح...`)
+                        .setMinValues(item.chooseCount)
+                        .setMaxValues(item.chooseCount)
+                        .addOptions(
+                            SELECTABLE_RANK_PERMITS.map(p => ({
+                                label: p.label,
+                                value: p.value
+                            }))
+                        );
+
+                    const menuRow = new ActionRowBuilder().addComponents(permitMenu);
+                    const navRow = new ActionRowBuilder().addComponents(
+                        new ButtonBuilder()
+                            .setCustomId(`cat_ranks_${authorId}`)
+                            .setLabel('رجوع للرتب')
+                            .setStyle(ButtonStyle.Secondary)
+                    );
+
+                    return interaction.update({
+                        content: null,
+                        embeds: [pickEmbed],
+                        components: [menuRow, navRow]
+                    });
+                }
+
+                const autoPermits = item.autoPermits || [];
+                await sendTransferInvoice(interaction, item, autoPermits);
+            }
+
+            // ب) تأكيد اختيار التصاريح لرتبة بلاك كينج أو بلاتنيوم قبل إرسال أمر التحويل
+            if (prefix === 'pickpermits') {
+                await interaction.deferUpdate().catch(() => {});
+
+                const rankValue = parts[1];
+                const rankItem = ITEMS.ranks.find(r => r.value === rankValue);
+                if (!rankItem) return;
+
+                const chosenPermitRoleIds = interaction.values
+                    .map(val => SELECTABLE_RANK_PERMITS.find(p => p.value === val)?.roleId)
+                    .filter(Boolean);
+
+                await sendTransferInvoice(interaction, rankItem, chosenPermitRoleIds);
+            }
         }
+    } catch (err) {
+        console.error('Interaction handling error:', err);
     }
 });
 
