@@ -149,11 +149,14 @@ function savePurchases(map) {
     }
 }
 
+function formatTransferCommand(priceText) {
+    return `!cr ${CONFIG.RECIPIENT_ID} ${priceText} with tax`;
+}
+
 const pendingPurchases = loadPurchases();
 const ticketOwners = new Map();
 const ticketTimers = new Map();
 const pendingWelcomeChannels = new Map();
-// تخزين التصاريح المحددة مؤقتاً: key = `${channelId}_${userId}_${rankValue}` -> Set<permitKey>
 const draftPermitSelections = new Map();
 
 function getDraftKey(channelId, userId, rankValue) {
@@ -655,7 +658,6 @@ client.on('interactionCreate', async (interaction) => {
                 return;
             }
 
-            // تبديل اختيار تصريح (ptoggle_<rankValue>_<permitKey>_<authorId>)
             if (action === 'ptoggle') {
                 const rankValue = `${parts[1]}_${parts[2]}`;
                 const permitKey = parts[3];
@@ -685,7 +687,6 @@ client.on('interactionCreate', async (interaction) => {
                 return;
             }
 
-            // تأكيد اختيار التصاريح وإرسال الفاتورة (pconfirm_<rankValue>_<authorId>)
             if (action === 'pconfirm') {
                 const rankValue = `${parts[1]}_${parts[2]}`;
                 const rankItem = ITEMS.ranks.find((r) => r.value === rankValue);
@@ -723,7 +724,7 @@ client.on('interactionCreate', async (interaction) => {
                 });
                 savePurchases(pendingPurchases);
 
-                await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${rankItem.priceText} with tax`).catch(console.error);
+                await interaction.channel.send(formatTransferCommand(rankItem.priceText)).catch(console.error);
             }
         }
 
@@ -770,7 +771,7 @@ client.on('interactionCreate', async (interaction) => {
                 });
                 savePurchases(pendingPurchases);
 
-                await interaction.channel.send(`C ${CONFIG.RECIPIENT_ID} ${item.priceText} with tax`).catch(console.error);
+                await interaction.channel.send(formatTransferCommand(item.priceText)).catch(console.error);
             }
         }
     } catch (err) {
