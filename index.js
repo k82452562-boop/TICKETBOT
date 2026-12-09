@@ -33,7 +33,8 @@ const CONFIG = {
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474',
     TICKET_CATEGORY_ID: '1558418350990696448',
     PROBOT_ID: '282859044593598464',
-    INACTIVITY_MS: 30 * 60 * 1000,
+    INACTIVITY_MS: 30 * 60 * 1000, // 30 دقيقة
+    WARNING_MS: 25 * 60 * 1000, // تنبيه قبل 5 دقائق من الإغلاق
     THEME: {
         PRIMARY: '#111214',
         SECONDARY: '#1E1F22',
@@ -154,8 +155,9 @@ function formatTransferCommand(priceText) {
 }
 
 const pendingPurchases = loadPurchases();
+const pendingConfirmations = new Map(); // key: `${channelId}_${userId}` -> { item, selectedPermits }
 const ticketOwners = new Map();
-const ticketTimers = new Map();
+const ticketTimers = new Map(); // Map<ChannelId, { warningTimer, closeTimer }>
 const pendingWelcomeChannels = new Map();
 const draftPermitSelections = new Map();
 
@@ -163,10 +165,15 @@ function getDraftKey(channelId, userId, rankValue) {
     return `${channelId}_${userId}_${rankValue}`;
 }
 
+function getConfirmKey(channelId, userId) {
+    return `${channelId}_${userId}`;
+}
+
 function clearTicketTimer(channelId) {
-    const timer = ticketTimers.get(channelId);
-    if (timer) {
-        clearTimeout(timer);
+    const timers = ticketTimers.get(channelId);
+    if (timers) {
+        if (timers.warningTimer) clearTimeout(timers.warningTimer);
+        if (timers.closeTimer) clearTimeout(timers.closeTimer);
         ticketTimers.delete(channelId);
     }
 }
@@ -174,7 +181,23 @@ function clearTicketTimer(channelId) {
 function startInactivityTimer(channelId, ownerId) {
     clearTicketTimer(channelId);
 
-    const timer = setTimeout(async () => {
+    const warningTimer = setTimeout(async () => {
+        const channel = await client.channels.fetch(channelId).catch(() => null);
+        if (channel && channel.isTextBased()) {
+            const targetId = pendingPurchases.get(channelId)?.buyerId || ownerId || ticketOwners.get(channelId);
+            await channel.send({
+                content: targetId ? `<@${targetId}>` : null,
+                embeds: [
+                    new EmbedBuilder()
+                        .setColor(CONFIG.THEME.SECONDARY)
+                        .setTitle('تنبيه قرب إغلاق التذكرة')
+                        .setDescription('متبقي **5 دقائق** على إغلاق التكت تلقائياً لعدم إتمام التحويل. يرجى إتمام التحويل في روم اللوق قبل انتهاء المهلة.')
+                ]
+            }).catch(() => {});
+        }
+    }, CONFIG.WARNING_MS);
+
+    const closeTimer = setTimeout(async () => {
         ticketTimers.delete(channelId);
 
         const purchase = pendingPurchases.get(channelId);
@@ -199,7 +222,16 @@ function startInactivityTimer(channelId, ownerId) {
         }
     }, CONFIG.INACTIVITY_MS);
 
-    ticketTimers.set(channelId, timer);
+    ticketTimers.set(channelId, { warningTimer, closeTimer });
+}
+
+function hasActivePurchaseInOtherChannel(userId, currentChannelId) {
+    for (const [chId, p] of pendingPurchases.entries()) {
+        if (p.buyerId === userId && chId !== currentChannelId) {
+            return chId;
+        }
+    }
+    return null;
 }
 
 function buildMainStoreEmbed(guild, mentionUserId = null) {
@@ -239,7 +271,7 @@ function buildMainStoreEmbed(guild, mentionUserId = null) {
             },
             {
                 name: 'طريقة الطلب والتسليم',
-                value: 'اختر القسم من الأزرار بالأسفل، وسيصلك أمر التحويل الجاهز مع الضريبة وتُسلَّم رتبتك وتصاريحك تلقائياً فور وصول التحويل (مهلة التذكرة 30 دقيقة).',
+                value: 'اختر القسم من الأزرار بالأسفل، راجع ملخص الطلب ثم أكّد لإرسال أمر التحويل `!cr` مع الضريبة. يتم التسليم وحذف التكت تلقائياً فور وصول التحويل (مهلة التذكرة 30 دقيقة).',
                 inline: false
             }
         )
@@ -281,7 +313,7 @@ function buildPermitPickerView(rankItem, selectedSet, authorId) {
         .setColor(CONFIG.THEME.SECONDARY)
         .setTitle(`اختيار التصاريح — ${rankItem.label}`)
         .setDescription(
-            `اضغط على الأزرار لاختيار **${rankItem.chooseCount}** تصاريح، ثم اضغط **تأكيد الطلب**:\n` +
+            `اضغط على الأزرار لاختيار **${rankItem.chooseCount}** تصاريح، ثم اضغط **متابعة للملخص**:\n` +
             '────────────────────────────\n' +
             `**المحدد حالياً (${selectedArr.length}/${rankItem.chooseCount}):** ${chosenText}`
         )
@@ -300,7 +332,7 @@ function buildPermitPickerView(rankItem, selectedSet, authorId) {
     const actionRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId(`pconfirm_${rankItem.value}_${authorId}`)
-            .setLabel('تأكيد الطلب')
+            .setLabel('متابعة للملخص')
             .setStyle(ButtonStyle.Primary)
             .setDisabled(selectedArr.length !== rankItem.chooseCount),
         new ButtonBuilder()
@@ -310,6 +342,37 @@ function buildPermitPickerView(rankItem, selectedSet, authorId) {
     );
 
     return { embeds: [embed], components: [toggleRow, actionRow] };
+}
+
+function buildOrderSummaryView(item, selectedPermits, authorId) {
+    const permitsText = selectedPermits.length > 0
+        ? getPermitLabelsByIds(selectedPermits).join('\n')
+        : 'لا يوجد';
+
+    const embed = new EmbedBuilder()
+        .setColor(CONFIG.THEME.SECONDARY)
+        .setTitle('تأكيد تفاصيل الطلب قبل التحويل')
+        .setDescription('تأكد من صحة التفاصيل التالية قبل إرسال أمر التحويل:')
+        .addFields(
+            { name: 'المنتج / الرتبة', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
+            { name: 'السعر المطلوب', value: `\`${item.priceText}\``, inline: true },
+            { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true },
+            { name: 'التصاريح المرفقة', value: permitsText, inline: false }
+        )
+        .setFooter({ text: 'اضغط إرسال أمر التحويل لتأكيد الطلب' });
+
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`sendorder_${item.value}_${authorId}`)
+            .setLabel('إرسال أمر التحويل')
+            .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+            .setCustomId(`back_main_${authorId}`)
+            .setLabel('تغيير الاختيار')
+            .setStyle(ButtonStyle.Secondary)
+    );
+
+    return { embeds: [embed], components: [row] };
 }
 
 function buildInvoiceEmbed(item, selectedPermits) {
@@ -338,7 +401,7 @@ function buildInvoiceEmbed(item, selectedPermits) {
         .setTimestamp();
 }
 
-async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketChannel) {
+async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketChannel, modeLabel = 'تلقائي') {
     const logChannel = await guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
     if (!logChannel) return;
 
@@ -353,19 +416,84 @@ async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketCha
             iconURL: guild.iconURL({ dynamic: true }) || undefined
         })
         .setTitle('سجل عملية شراء مكتملة')
-        .setDescription('تم تأكيد التحويل وتسليم المنتج تلقائياً وحذف التكت.')
+        .setDescription('تم تأكيد التحويل وتسليم المنتج بنجاح.')
         .addFields(
             { name: 'المشتري', value: `<@${buyerId}>\n\`${buyerId}\``, inline: true },
             { name: 'المنتج / الرتبة', value: `${item.label}\n<@&${item.roleId}>`, inline: true },
             { name: 'السعر', value: `\`${item.priceText}\``, inline: true },
             { name: 'التصاريح المسلّمة', value: permitsDisplay, inline: false },
-            { name: 'حالة التسليم', value: 'تم التسليم تلقائياً', inline: true },
+            { name: 'حالة التسليم', value: `تم التسليم (${modeLabel})`, inline: true },
             { name: 'التكت', value: `\`${ticketChannel.name}\` (\`${ticketChannel.id}\`)`, inline: true }
         )
         .setFooter({ text: 'سجل المشتريات المعتمد' })
         .setTimestamp();
 
     await logChannel.send({ embeds: [logEmbed] }).catch(console.error);
+}
+
+async function fulfillPurchase(guild, channelId, purchase, transferredAmountText, modeLabel = 'تلقائي') {
+    clearTicketTimer(channelId);
+
+    const ticketChannel = await guild.channels.fetch(channelId).catch(() => null);
+    const member = await guild.members.fetch(purchase.buyerId).catch(() => null);
+    const rolesToAdd = [
+        purchase.item.roleId,
+        ...(purchase.selectedPermits || [])
+    ];
+
+    const failedRoles = [];
+    if (member) {
+        for (const rId of rolesToAdd) {
+            await member.roles.add(rId).catch((err) => {
+                console.error(`Failed to add role ${rId}:`, err);
+                failedRoles.push(rId);
+            });
+        }
+    }
+
+    const grantedPermits = purchase.selectedPermits || [];
+    const permitsText = grantedPermits.length > 0
+        ? `\n**التصاريح المسلّمة:** ${getPermitLabelsByIds(grantedPermits).join('، ')}`
+        : '';
+
+    const failedText = failedRoles.length > 0
+        ? `\n**تنبيه:** تعذر إضافة بعض الرتب تلقائياً (${failedRoles.map((id) => `<@&${id}>`).join('، ')})، يرجى مراجعة ترتيب رتب البوت.`
+        : '';
+
+    const successEmbed = new EmbedBuilder()
+        .setColor(CONFIG.THEME.SUCCESS)
+        .setTitle('تم إتمام الشراء وتسليم المنتج')
+        .setDescription(
+            'تم التحقق من التحويل بنجاح وتفعيل الرتبة مباشرة، وسيتم حذف التكت فوراً.\n' +
+            '────────────────────────────' +
+            permitsText +
+            failedText
+        )
+        .addFields(
+            { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
+            { name: 'المنتج', value: `${purchase.item.label} (<@&${purchase.item.roleId}>)`, inline: true },
+            { name: 'المبلغ المستلم', value: `\`${transferredAmountText}\``, inline: true }
+        )
+        .setFooter({ text: 'التسليم الآلي مكتمل' })
+        .setTimestamp();
+
+    if (ticketChannel) {
+        await ticketChannel.send({ content: `<@${purchase.buyerId}>`, embeds: [successEmbed] }).catch(() => {});
+        await sendPurchaseLog(guild, purchase.buyerId, purchase.item, grantedPermits, ticketChannel, modeLabel);
+    }
+
+    pendingPurchases.delete(channelId);
+    ticketOwners.delete(channelId);
+    savePurchases(pendingPurchases);
+
+    if (ticketChannel && ticketChannel.deletable) {
+        setTimeout(async () => {
+            const ch = await guild.channels.fetch(channelId).catch(() => null);
+            if (ch && ch.deletable) {
+                await ch.delete('تم إتمام عملية الشراء وتسليم المنتج').catch(console.error);
+            }
+        }, 2000);
+    }
 }
 
 async function sendTicketWelcome(channel, ownerId) {
@@ -445,74 +573,45 @@ client.on('messageCreate', async (message) => {
 
     if (message.author.bot && message.author.id !== CONFIG.PROBOT_ID) return;
 
+    // 1. مراقبة روم التحويلات لصيغة !cr وتحويلات بروبوت
     if (message.channel.id === CONFIG.LOG_CHANNEL_ID && message.author.id === CONFIG.PROBOT_ID) {
-        const content = message.content;
-        if (content.includes('has transferred') && content.includes(CONFIG.RECIPIENT_ID)) {
-            const amountMatch = content.match(/`\$(\d+)`/);
+        const content = message.content || '';
+        const embedDesc = message.embeds?.[0]?.description || '';
+        const combined = `${content}\n${embedDesc}`;
+
+        if (combined.includes('has transferred') && combined.includes(CONFIG.RECIPIENT_ID)) {
+            const amountMatch = combined.match(/`\$(\d+)`/) || combined.match(/\$(\d[\d,]*)/);
             if (!amountMatch) return;
 
-            const transferredAmount = parseInt(amountMatch[1], 10);
+            const transferredAmount = parseInt(amountMatch[1].replace(/,/g, ''), 10);
+            let matched = false;
 
             for (const [channelId, purchase] of pendingPurchases.entries()) {
                 if (purchase.item.amount === transferredAmount) {
-                    clearTicketTimer(channelId);
-
-                    const ticketChannel = await client.channels.fetch(channelId).catch(() => null);
-                    if (!ticketChannel) {
-                        pendingPurchases.delete(channelId);
-                        ticketOwners.delete(channelId);
-                        savePurchases(pendingPurchases);
-                        continue;
-                    }
-
-                    const member = await message.guild.members.fetch(purchase.buyerId).catch(() => null);
-                    const rolesToAdd = [
-                        purchase.item.roleId,
-                        ...(purchase.selectedPermits || [])
-                    ];
-
-                    if (member) {
-                        for (const rId of rolesToAdd) {
-                            await member.roles.add(rId).catch(console.error);
-                        }
-                    }
-
-                    const grantedPermits = purchase.selectedPermits || [];
-                    const permitsText = grantedPermits.length > 0
-                        ? `\n**التصاريح المسلّمة:** ${getPermitLabelsByIds(grantedPermits).join('، ')}`
-                        : '';
-
-                    const successEmbed = new EmbedBuilder()
-                        .setColor(CONFIG.THEME.SUCCESS)
-                        .setTitle('تم إتمام الشراء وتسليم المنتج')
-                        .setDescription(
-                            'تم التحقق من التحويل بنجاح وتفعيل الرتبة مباشرة، وسيتم حذف التكت فوراً.\n' +
-                            '────────────────────────────' +
-                            permitsText
-                        )
-                        .addFields(
-                            { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
-                            { name: 'المنتج', value: `${purchase.item.label} (<@&${purchase.item.roleId}>)`, inline: true },
-                            { name: 'المبلغ المستلم', value: `\`$${transferredAmount.toLocaleString()}\``, inline: true }
-                        )
-                        .setFooter({ text: 'التسليم الآلي مكتمل' })
-                        .setTimestamp();
-
-                    await ticketChannel.send({ content: `<@${purchase.buyerId}>`, embeds: [successEmbed] }).catch(() => {});
-                    await sendPurchaseLog(message.guild, purchase.buyerId, purchase.item, grantedPermits, ticketChannel);
-
-                    pendingPurchases.delete(channelId);
-                    ticketOwners.delete(channelId);
-                    savePurchases(pendingPurchases);
-
-                    setTimeout(async () => {
-                        const ch = await client.channels.fetch(channelId).catch(() => null);
-                        if (ch && ch.deletable) {
-                            await ch.delete('تم إتمام عملية الشراء وتسليم المنتج').catch(console.error);
-                        }
-                    }, 2000);
-
+                    matched = true;
+                    await fulfillPurchase(
+                        message.guild,
+                        channelId,
+                        purchase,
+                        `$${transferredAmount.toLocaleString()}`,
+                        'تلقائي'
+                    );
                     break;
+                }
+            }
+
+            if (!matched) {
+                const logCh = await message.guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
+                if (logCh) {
+                    await logCh.send({
+                        embeds: [
+                            new EmbedBuilder()
+                                .setColor(CONFIG.THEME.SECONDARY)
+                                .setTitle('تنبيه تحويل غير مطابق لطلب نشط')
+                                .setDescription(`وصل تحويل بقيمة \`$${transferredAmount.toLocaleString()}\` إلى <@${CONFIG.RECIPIENT_ID}> دون وجود طلب معلق مطابق حالياً.`)
+                                .setTimestamp()
+                        ]
+                    }).catch(() => {});
                 }
             }
         }
@@ -523,7 +622,15 @@ client.on('messageCreate', async (message) => {
     const args = message.content.slice(CONFIG.PREFIX.length).trim().split(/ +/);
     const command = args.shift().toLowerCase();
 
+    // 2. أمر -شراء أو -تحويل
     if (command === 'شراء' || command === 'تحويل') {
+        const otherChannelId = hasActivePurchaseInOtherChannel(message.author.id, message.channel.id);
+        if (otherChannelId) {
+            return message.reply({
+                content: `لديك طلب شراء معلق بالفعل في <#${otherChannelId}>. أكمله أو ألغِه أولاً.`
+            });
+        }
+
         ticketOwners.set(message.channel.id, message.author.id);
         startInactivityTimer(message.channel.id, message.author.id);
 
@@ -533,6 +640,7 @@ client.on('messageCreate', async (message) => {
         });
     }
 
+    // 3. أمر -طلب لعرض الطلب المعلق الحالي في التكت
     if (command === 'طلب') {
         const purchase = pendingPurchases.get(message.channel.id);
         if (!purchase) {
@@ -558,6 +666,7 @@ client.on('messageCreate', async (message) => {
         await message.reply({ embeds: [statusEmbed] });
     }
 
+    // 4. أمر -الغاء لإلغاء الطلب المعلق في التكت
     if (command === 'الغاء' || command === 'إلغاء') {
         const purchase = pendingPurchases.get(message.channel.id);
         if (!purchase) {
@@ -572,6 +681,45 @@ client.on('messageCreate', async (message) => {
         savePurchases(pendingPurchases);
 
         await message.reply({ content: `تم إلغاء طلب شراء **${purchase.item.label}** بنجاح.` });
+    }
+
+    // 5. أمر -فحص لعرض جميع الطلبات المعلقة حالياً
+    if (command === 'فحص') {
+        if (pendingPurchases.size === 0) {
+            return message.reply({ content: 'لا توجد أي طلبات شراء معلقة حالياً.' });
+        }
+
+        const lines = [];
+        for (const [chId, p] of pendingPurchases.entries()) {
+            lines.push(`• <#${chId}> (\`${chId}\`) — <@${p.buyerId}> — **${p.item.label}** (\`${p.item.priceText}\`)`);
+        }
+
+        await message.reply({
+            embeds: [
+                new EmbedBuilder()
+                    .setColor(CONFIG.THEME.SECONDARY)
+                    .setTitle(`الطلبات المعلقة الحالية (${pendingPurchases.size})`)
+                    .setDescription(lines.join('\n'))
+                    .setTimestamp()
+            ]
+        });
+    }
+
+    // 6. أمر -تسليم <رقم_التكت> للطوارئ عند الحاجة
+    if (command === 'تسليم') {
+        const targetChannelId = args[0] || message.channel.id;
+        const purchase = pendingPurchases.get(targetChannelId);
+        if (!purchase) {
+            return message.reply({ content: `لا يوجد طلب معلق للتكت \`${targetChannelId}\`.` });
+        }
+
+        await fulfillPurchase(
+            message.guild,
+            targetChannelId,
+            purchase,
+            purchase.item.priceText,
+            `تأكيد عبر ${message.author.tag}`
+        );
     }
 });
 
@@ -589,6 +737,7 @@ client.on('interactionCreate', async (interaction) => {
             }
 
             if (action === 'cancel' && parts[1] === 'flow') {
+                pendingConfirmations.delete(getConfirmKey(interaction.channel.id, interaction.user.id));
                 await interaction.update({
                     content: 'تم إغلاق قائمة الشراء.',
                     embeds: [],
@@ -600,6 +749,7 @@ client.on('interactionCreate', async (interaction) => {
             }
 
             if (action === 'back' && parts[1] === 'main') {
+                pendingConfirmations.delete(getConfirmKey(interaction.channel.id, interaction.user.id));
                 await interaction.update({
                     content: null,
                     embeds: [buildMainStoreEmbed(interaction.guild, interaction.user.id)],
@@ -697,7 +847,7 @@ client.on('interactionCreate', async (interaction) => {
 
                 if (currentSet.size !== rankItem.chooseCount) {
                     return interaction.reply({
-                        content: `يجب اختيار ${rankItem.chooseCount} تصاريح بالضبط قبل التأكيد.`,
+                        content: `يجب اختيار ${rankItem.chooseCount} تصاريح بالضبط قبل المتابعة.`,
                         ephemeral: true
                     });
                 }
@@ -707,10 +857,33 @@ client.on('interactionCreate', async (interaction) => {
                     .filter(Boolean);
 
                 draftPermitSelections.delete(draftKey);
+                pendingConfirmations.set(getConfirmKey(interaction.channel.id, interaction.user.id), {
+                    item: rankItem,
+                    selectedPermits: chosenPermitRoleIds
+                });
+
+                await interaction.update(buildOrderSummaryView(rankItem, chosenPermitRoleIds, interaction.user.id));
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
+                return;
+            }
+
+            if (action === 'sendorder') {
+                const confirmKey = getConfirmKey(interaction.channel.id, interaction.user.id);
+                const staged = pendingConfirmations.get(confirmKey);
+                const itemValue = `${parts[1]}_${parts[2]}`;
+                const allItems = [...ITEMS.ranks, ...ITEMS.permits];
+                const fallbackItem = allItems.find((i) => i.value === itemValue);
+
+                const item = staged?.item || fallbackItem;
+                const selectedPermits = staged?.selectedPermits || (fallbackItem?.autoPermits || []);
+                if (!item) return;
+
+                pendingConfirmations.delete(confirmKey);
 
                 await interaction.update({
                     content: null,
-                    embeds: [buildInvoiceEmbed(rankItem, chosenPermitRoleIds)],
+                    embeds: [buildInvoiceEmbed(item, selectedPermits)],
                     components: []
                 });
 
@@ -719,12 +892,12 @@ client.on('interactionCreate', async (interaction) => {
 
                 pendingPurchases.set(interaction.channel.id, {
                     buyerId: interaction.user.id,
-                    item: rankItem,
-                    selectedPermits: chosenPermitRoleIds
+                    item,
+                    selectedPermits
                 });
                 savePurchases(pendingPurchases);
 
-                await interaction.channel.send(formatTransferCommand(rankItem.priceText)).catch(console.error);
+                await interaction.channel.send(formatTransferCommand(item.priceText)).catch(console.error);
             }
         }
 
@@ -755,23 +928,14 @@ client.on('interactionCreate', async (interaction) => {
                 }
 
                 const autoPermits = item.autoPermits || [];
-                await interaction.update({
-                    content: null,
-                    embeds: [buildInvoiceEmbed(item, autoPermits)],
-                    components: []
-                });
-
-                ticketOwners.set(interaction.channel.id, interaction.user.id);
-                startInactivityTimer(interaction.channel.id, interaction.user.id);
-
-                pendingPurchases.set(interaction.channel.id, {
-                    buyerId: interaction.user.id,
+                pendingConfirmations.set(getConfirmKey(interaction.channel.id, interaction.user.id), {
                     item,
                     selectedPermits: autoPermits
                 });
-                savePurchases(pendingPurchases);
 
-                await interaction.channel.send(formatTransferCommand(item.priceText)).catch(console.error);
+                await interaction.update(buildOrderSummaryView(item, autoPermits, authorId));
+                ticketOwners.set(interaction.channel.id, interaction.user.id);
+                startInactivityTimer(interaction.channel.id, interaction.user.id);
             }
         }
     } catch (err) {
