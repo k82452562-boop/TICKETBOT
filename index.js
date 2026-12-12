@@ -46,6 +46,11 @@ const CONFIG = {
     }
 };
 
+function isPurchaseTicketChannelName(name = '') {
+    const clean = String(name).trim();
+    return clean.startsWith('تذكرة-الشراء-') || clean.startsWith('🛒تذكرة-الشراء-') || clean.includes('تذكرة-الشراء-');
+}
+
 function getAmountWithTax(netAmount) {
     return Math.ceil(netAmount / 0.95);
 }
@@ -189,7 +194,9 @@ async function setupTransferChannelForOrder(guild, ticketChannel, buyerId) {
         return CONFIG.FALLBACK_TRANSFER_CHANNEL_ID;
     }
 
-    const safeName = `pay-${ticketChannel.name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 18) || ticketChannel.id.slice(-6)}`;
+    const ticketNumMatch = ticketChannel.name.match(/(\d+)/);
+    const suffix = ticketNumMatch ? ticketNumMatch[1] : ticketChannel.id.slice(-6);
+    const safeName = `pay-${suffix}`;
     const parentId = ticketChannel.parentId || CONFIG.TICKET_CATEGORY_ID || null;
 
     const created = await guild.channels.create({
@@ -588,8 +595,6 @@ async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketCha
 async function fulfillPurchase(guild, channelId, purchase, transferredAmountText, modeLabel = 'تلقائي') {
     if (purchase.completedAt) return;
 
-    await cleanupTransferChannel(guild, purchase);
-
     const ticketChannel = await guild.channels.fetch(channelId).catch(() => null);
     const member = await guild.members.fetch(purchase.buyerId).catch(() => null);
     const rolesToAdd = [
@@ -618,6 +623,8 @@ async function fulfillPurchase(guild, channelId, purchase, transferredAmountText
         }).catch(() => {});
         await sendPurchaseLog(guild, purchase.buyerId, purchase.item, grantedPermits, ticketChannel, modeLabel);
     }
+
+    await cleanupTransferChannel(guild, purchase);
 
     pendingPurchases.set(channelId, {
         ...purchase,
@@ -694,6 +701,10 @@ async function sendTicketWelcome(channel, ownerId) {
         pendingWelcomeChannels.delete(channel.id);
     }
 
+    if (!isPurchaseTicketChannelName(channel.name)) {
+        return;
+    }
+
     if (ownerId) {
         ticketOwners.set(channel.id, ownerId);
     }
@@ -712,7 +723,7 @@ async function sendTicketWelcome(channel, ownerId) {
 client.on('channelCreate', async (channel) => {
     if (!channel.guild) return;
     if (channel.type !== ChannelType.GuildText) return;
-    if (channel.parentId !== CONFIG.TICKET_CATEGORY_ID) return;
+    if (!isPurchaseTicketChannelName(channel.name)) return;
 
     const fallbackTimeout = setTimeout(async () => {
         pendingWelcomeChannels.delete(channel.id);
@@ -756,7 +767,7 @@ client.on('messageCreate', async (message) => {
     if (
         message.author.bot &&
         message.author.id !== client.user.id &&
-        message.channel.parentId === CONFIG.TICKET_CATEGORY_ID &&
+        isPurchaseTicketChannelName(message.channel.name) &&
         pendingWelcomeChannels.has(message.channel.id)
     ) {
         const mentionMatch = message.content.match(/<@!?(\d+)>/);
@@ -1027,7 +1038,7 @@ client.on('interactionCreate', async (interaction) => {
             if (action === 'sendorder') {
                 const confirmKey = getConfirmKey(interaction.channel.id, interaction.user.id);
                 const staged = pendingConfirmations.get(confirmKey);
-                const itemValue = `${parts[1]}_${parts[2]}`;
+                const itemValue = parts.slice(1, -1).join('_');
                 const fallbackItem = ALL_ITEMS.find((i) => i.value === itemValue);
 
                 const item = staged?.item || fallbackItem;
