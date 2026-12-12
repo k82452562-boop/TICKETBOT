@@ -33,14 +33,23 @@ const CONFIG = {
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474',
     TICKET_CATEGORY_ID: '1558418350990696448',
     PROBOT_ID: '282859044593598464',
-    INACTIVITY_MS: 30 * 60 * 1000, // 30 دقيقة
-    WARNING_MS: 25 * 60 * 1000, // تنبيه قبل 5 دقائق من الإغلاق
+    INACTIVITY_MS: 30 * 60 * 1000,
+    WARNING_MS: 25 * 60 * 1000,
     THEME: {
         PRIMARY: '#111214',
         SECONDARY: '#1E1F22',
         SUCCESS: '#18191C'
     }
 };
+
+function getAmountWithTax(netAmount) {
+    return Math.ceil(netAmount / 0.95);
+}
+
+function formatTransferCommand(netAmount) {
+    const taxedAmount = getAmountWithTax(netAmount);
+    return `!cr ${CONFIG.RECIPIENT_ID} ${taxedAmount}`;
+}
 
 const BUNDLE_PERMIT_IDS = {
     wraps: '1545694795396161556',
@@ -150,16 +159,54 @@ function savePurchases(map) {
     }
 }
 
-function formatTransferCommand(priceText) {
-    return `!cr ${CONFIG.RECIPIENT_ID} ${priceText} with tax`;
-}
-
 const pendingPurchases = loadPurchases();
-const pendingConfirmations = new Map(); // key: `${channelId}_${userId}` -> { item, selectedPermits }
+const pendingConfirmations = new Map();
 const ticketOwners = new Map();
-const ticketTimers = new Map(); // Map<ChannelId, { warningTimer, closeTimer }>
+const ticketTimers = new Map();
 const pendingWelcomeChannels = new Map();
 const draftPermitSelections = new Map();
+const processedTransferMessages = new Set();
+
+function parseNum(str) {
+    if (!str) return null;
+    const cleaned = String(str).replace(/,/g, '').trim();
+    const num = parseInt(cleaned, 10);
+    return Number.isNaN(num) ? null : num;
+}
+
+function extractProBotTransferData(message) {
+    const parts = [];
+    if (message.content) parts.push(message.content);
+
+    for (const emb of message.embeds || []) {
+        if (emb.title) parts.push(emb.title);
+        if (emb.description) parts.push(emb.description);
+        for (const f of emb.fields || []) {
+            if (f.name) parts.push(f.name);
+            if (f.value) parts.push(f.value);
+        }
+    }
+
+    const fullText = parts.join('\n');
+
+    // مطابقة صيغة الإيمبد الجديدة: Sent 1,000,000 Credits to ... They received 950,000 after the 5% tax.
+    const sentMatch = fullText.match(/Sent\s+([\d,]+)\s+Credits/i);
+    const receivedMatch = fullText.match(/received\s+([\d,]+)\s+after/i);
+    const legacyMatch = fullText.match(/has transferred\s+`?\$?([\d,]+)`?/i);
+
+    const sentAmount = sentMatch ? parseNum(sentMatch[1]) : (legacyMatch ? parseNum(legacyMatch[1]) : null);
+    const receivedAmount = receivedMatch ? parseNum(receivedMatch[1]) : null;
+
+    // التأكد أن التحويل موجه للحساب المستلم أو يخص تحويل كريديت
+    const targetsRecipient =
+        fullText.includes(CONFIG.RECIPIENT_ID) ||
+        /Sent\s+[\d,]+\s+Credits\s+to/i.test(fullText);
+
+    if (!targetsRecipient) return null;
+    if (!sentAmount && !receivedAmount) return null;
+
+    return { sentAmount, receivedAmount, fullText };
+}
 
 function getDraftKey(channelId, userId, rankValue) {
     return `${channelId}_${userId}_${rankValue}`;
@@ -240,11 +287,11 @@ function buildMainStoreEmbed(guild, mentionUserId = null) {
         : 'أهلاً بك، اختر القسم المطلوب للبدء بعملية الشراء:';
 
     const ranksOverview = ITEMS.ranks
-        .map((r) => `• **${r.label}** (\`${r.priceText}\`) — ${r.perkSummary}`)
+        .map((r) => `• **${r.label}** (\`${r.priceText}\` • مع الضريبة: \`${getAmountWithTax(r.amount).toLocaleString()}\`) — ${r.perkSummary}`)
         .join('\n');
 
     const permitsOverview = ITEMS.permits
-        .map((p) => `• **${p.label}** — \`${p.priceText}\``)
+        .map((p) => `• **${p.label}** — \`${p.priceText}\` (مع الضريبة: \`${getAmountWithTax(p.amount).toLocaleString()}\`)`)
         .join('\n');
 
     return new EmbedBuilder()
@@ -271,7 +318,7 @@ function buildMainStoreEmbed(guild, mentionUserId = null) {
             },
             {
                 name: 'طريقة الطلب والتسليم',
-                value: 'اختر القسم من الأزرار بالأسفل، راجع ملخص الطلب ثم أكّد لإرسال أمر التحويل `!cr` مع الضريبة. يتم التسليم وحذف التكت تلقائياً فور وصول التحويل (مهلة التذكرة 30 دقيقة).',
+                value: 'اختر القسم من الأزرار بالأسفل، راجع ملخص الطلب ثم أكّد لإرسال أمر التحويل `!cr` مع ضريبة 5%. يتم التسليم وحذف التكت تلقائياً فور وصول التحويل (مهلة التذكرة 30 دقيقة).',
                 inline: false
             }
         )
@@ -349,13 +396,16 @@ function buildOrderSummaryView(item, selectedPermits, authorId) {
         ? getPermitLabelsByIds(selectedPermits).join('\n')
         : 'لا يوجد';
 
+    const taxedAmount = getAmountWithTax(item.amount);
+
     const embed = new EmbedBuilder()
         .setColor(CONFIG.THEME.SECONDARY)
         .setTitle('تأكيد تفاصيل الطلب قبل التحويل')
         .setDescription('تأكد من صحة التفاصيل التالية قبل إرسال أمر التحويل:')
         .addFields(
             { name: 'المنتج / الرتبة', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
-            { name: 'السعر المطلوب', value: `\`${item.priceText}\``, inline: true },
+            { name: 'السعر الصافي', value: `\`${item.priceText}\` (\`${item.amount.toLocaleString()}\`)`, inline: true },
+            { name: 'المبلغ مع الضريبة (5%)', value: `\`${taxedAmount}\``, inline: true },
             { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true },
             { name: 'التصاريح المرفقة', value: permitsText, inline: false }
         )
@@ -380,6 +430,8 @@ function buildInvoiceEmbed(item, selectedPermits) {
         ? `\n**التصاريح المرفقة:** ${getPermitLabelsByIds(selectedPermits).join('، ')}`
         : '';
 
+    const taxedAmount = getAmountWithTax(item.amount);
+
     return new EmbedBuilder()
         .setColor(CONFIG.THEME.PRIMARY)
         .setTitle(`فاتورة شراء — ${item.label}`)
@@ -390,7 +442,8 @@ function buildInvoiceEmbed(item, selectedPermits) {
         )
         .addFields(
             { name: 'المنتج المختار', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
-            { name: 'السعر المطلوب', value: `\`${item.priceText}\``, inline: true },
+            { name: 'السعر الصافي', value: `\`${item.priceText}\``, inline: true },
+            { name: 'المبلغ مع الضريبة (5%)', value: `\`${taxedAmount}\``, inline: true },
             { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true },
             {
                 name: 'خطوات التنفيذ',
@@ -420,7 +473,7 @@ async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketCha
         .addFields(
             { name: 'المشتري', value: `<@${buyerId}>\n\`${buyerId}\``, inline: true },
             { name: 'المنتج / الرتبة', value: `${item.label}\n<@&${item.roleId}>`, inline: true },
-            { name: 'السعر', value: `\`${item.priceText}\``, inline: true },
+            { name: 'السعر', value: `\`${item.priceText}\` (\`${getAmountWithTax(item.amount)}\` بالضريبة)`, inline: true },
             { name: 'التصاريح المسلّمة', value: permitsDisplay, inline: false },
             { name: 'حالة التسليم', value: `تم التسليم (${modeLabel})`, inline: true },
             { name: 'التكت', value: `\`${ticketChannel.name}\` (\`${ticketChannel.id}\`)`, inline: true }
@@ -496,6 +549,59 @@ async function fulfillPurchase(guild, channelId, purchase, transferredAmountText
     }
 }
 
+async function handleProBotMessage(message) {
+    if (!message.guild) return;
+    if (message.channel.id !== CONFIG.LOG_CHANNEL_ID) return;
+    if (message.author?.id !== CONFIG.PROBOT_ID) return;
+    if (processedTransferMessages.has(message.id)) return;
+
+    const transferData = extractProBotTransferData(message);
+    if (!transferData) return;
+
+    const { sentAmount, receivedAmount } = transferData;
+    let matched = false;
+
+    for (const [channelId, purchase] of pendingPurchases.entries()) {
+        const netAmount = purchase.item.amount;
+        const taxedAmount = getAmountWithTax(netAmount);
+
+        const isMatch =
+            (sentAmount !== null && (sentAmount === netAmount || sentAmount === taxedAmount)) ||
+            (receivedAmount !== null && (receivedAmount === netAmount || receivedAmount === taxedAmount));
+
+        if (isMatch) {
+            matched = true;
+            processedTransferMessages.add(message.id);
+            const displayAmount = (receivedAmount || sentAmount).toLocaleString();
+            await fulfillPurchase(
+                message.guild,
+                channelId,
+                purchase,
+                `${displayAmount} Credits`,
+                'تلقائي'
+            );
+            break;
+        }
+    }
+
+    if (!matched) {
+        processedTransferMessages.add(message.id);
+        const logCh = await message.guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
+        if (logCh) {
+            const reported = receivedAmount || sentAmount;
+            await logCh.send({
+                embeds: [
+                    new EmbedBuilder()
+                        .setColor(CONFIG.THEME.SECONDARY)
+                        .setTitle('تنبيه تحويل غير مطابق لطلب نشط')
+                        .setDescription(`وصل تحويل بقيمة \`${reported.toLocaleString()}\` Credits دون وجود طلب معلق مطابق حالياً.`)
+                        .setTimestamp()
+                ]
+            }).catch(() => {});
+        }
+    }
+}
+
 async function sendTicketWelcome(channel, ownerId) {
     if (pendingWelcomeChannels.has(channel.id)) {
         clearTimeout(pendingWelcomeChannels.get(channel.id));
@@ -551,6 +657,13 @@ client.once('ready', () => {
     }
 });
 
+client.on('messageUpdate', async (_oldMessage, newMessage) => {
+    const msg = newMessage.partial ? await newMessage.fetch().catch(() => null) : newMessage;
+    if (msg) {
+        await handleProBotMessage(msg);
+    }
+});
+
 client.on('messageCreate', async (message) => {
     if (!message.guild) return;
 
@@ -571,58 +684,16 @@ client.on('messageCreate', async (message) => {
         }
     }
 
-    if (message.author.bot && message.author.id !== CONFIG.PROBOT_ID) return;
-
-    // 1. مراقبة روم التحويلات لصيغة !cr وتحويلات بروبوت
     if (message.channel.id === CONFIG.LOG_CHANNEL_ID && message.author.id === CONFIG.PROBOT_ID) {
-        const content = message.content || '';
-        const embedDesc = message.embeds?.[0]?.description || '';
-        const combined = `${content}\n${embedDesc}`;
-
-        if (combined.includes('has transferred') && combined.includes(CONFIG.RECIPIENT_ID)) {
-            const amountMatch = combined.match(/`\$(\d+)`/) || combined.match(/\$(\d[\d,]*)/);
-            if (!amountMatch) return;
-
-            const transferredAmount = parseInt(amountMatch[1].replace(/,/g, ''), 10);
-            let matched = false;
-
-            for (const [channelId, purchase] of pendingPurchases.entries()) {
-                if (purchase.item.amount === transferredAmount) {
-                    matched = true;
-                    await fulfillPurchase(
-                        message.guild,
-                        channelId,
-                        purchase,
-                        `$${transferredAmount.toLocaleString()}`,
-                        'تلقائي'
-                    );
-                    break;
-                }
-            }
-
-            if (!matched) {
-                const logCh = await message.guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
-                if (logCh) {
-                    await logCh.send({
-                        embeds: [
-                            new EmbedBuilder()
-                                .setColor(CONFIG.THEME.SECONDARY)
-                                .setTitle('تنبيه تحويل غير مطابق لطلب نشط')
-                                .setDescription(`وصل تحويل بقيمة \`$${transferredAmount.toLocaleString()}\` إلى <@${CONFIG.RECIPIENT_ID}> دون وجود طلب معلق مطابق حالياً.`)
-                                .setTimestamp()
-                        ]
-                    }).catch(() => {});
-                }
-            }
-        }
+        await handleProBotMessage(message);
         return;
     }
 
+    if (message.author.bot) return;
     if (!message.content.startsWith(CONFIG.PREFIX)) return;
     const args = message.content.slice(CONFIG.PREFIX.length).trim().split(/ +/);
     const command = args.shift().toLowerCase();
 
-    // 2. أمر -شراء أو -تحويل
     if (command === 'شراء' || command === 'تحويل') {
         const otherChannelId = hasActivePurchaseInOtherChannel(message.author.id, message.channel.id);
         if (otherChannelId) {
@@ -640,7 +711,6 @@ client.on('messageCreate', async (message) => {
         });
     }
 
-    // 3. أمر -طلب لعرض الطلب المعلق الحالي في التكت
     if (command === 'طلب') {
         const purchase = pendingPurchases.get(message.channel.id);
         if (!purchase) {
@@ -657,7 +727,7 @@ client.on('messageCreate', async (message) => {
             .addFields(
                 { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
                 { name: 'المنتج', value: purchase.item.label, inline: true },
-                { name: 'السعر', value: `\`${purchase.item.priceText}\``, inline: true },
+                { name: 'السعر مع الضريبة', value: `\`${getAmountWithTax(purchase.item.amount)}\``, inline: true },
                 { name: 'التصاريح المحددة', value: permitsInfo, inline: false },
                 { name: 'روم التحويل', value: `<#${CONFIG.LOG_CHANNEL_ID}>`, inline: true }
             )
@@ -666,7 +736,6 @@ client.on('messageCreate', async (message) => {
         await message.reply({ embeds: [statusEmbed] });
     }
 
-    // 4. أمر -الغاء لإلغاء الطلب المعلق في التكت
     if (command === 'الغاء' || command === 'إلغاء') {
         const purchase = pendingPurchases.get(message.channel.id);
         if (!purchase) {
@@ -683,7 +752,6 @@ client.on('messageCreate', async (message) => {
         await message.reply({ content: `تم إلغاء طلب شراء **${purchase.item.label}** بنجاح.` });
     }
 
-    // 5. أمر -فحص لعرض جميع الطلبات المعلقة حالياً
     if (command === 'فحص') {
         if (pendingPurchases.size === 0) {
             return message.reply({ content: 'لا توجد أي طلبات شراء معلقة حالياً.' });
@@ -691,7 +759,7 @@ client.on('messageCreate', async (message) => {
 
         const lines = [];
         for (const [chId, p] of pendingPurchases.entries()) {
-            lines.push(`• <#${chId}> (\`${chId}\`) — <@${p.buyerId}> — **${p.item.label}** (\`${p.item.priceText}\`)`);
+            lines.push(`• <#${chId}> (\`${chId}\`) — <@${p.buyerId}> — **${p.item.label}** (\`${getAmountWithTax(p.item.amount)}\`)`);
         }
 
         await message.reply({
@@ -705,7 +773,6 @@ client.on('messageCreate', async (message) => {
         });
     }
 
-    // 6. أمر -تسليم <رقم_التكت> للطوارئ عند الحاجة
     if (command === 'تسليم') {
         const targetChannelId = args[0] || message.channel.id;
         const purchase = pendingPurchases.get(targetChannelId);
@@ -717,7 +784,7 @@ client.on('messageCreate', async (message) => {
             message.guild,
             targetChannelId,
             purchase,
-            purchase.item.priceText,
+            `${getAmountWithTax(purchase.item.amount)}`,
             `تأكيد عبر ${message.author.tag}`
         );
     }
@@ -772,8 +839,9 @@ client.on('interactionCreate', async (interaction) => {
                     .setDescription(
                         selectedList
                             .map((item, idx) => {
+                                const taxed = getAmountWithTax(item.amount);
                                 const extra = item.perkSummary ? `\n  └ *${item.perkSummary}*` : '';
-                                return `**${idx + 1}. ${item.label}** — السعر: \`${item.priceText}\`${extra}`;
+                                return `**${idx + 1}. ${item.label}** — السعر: \`${item.priceText}\` (بالضريبة: \`${taxed}\`)${extra}`;
                             })
                             .join('\n')
                     )
@@ -785,7 +853,7 @@ client.on('interactionCreate', async (interaction) => {
                     .addOptions(
                         selectedList.map(item => ({
                             label: item.label,
-                            description: `السعر: ${item.priceText}`,
+                            description: `السعر: ${item.priceText} | بالضريبة: ${getAmountWithTax(item.amount)}`,
                             value: item.value
                         }))
                     );
@@ -897,7 +965,7 @@ client.on('interactionCreate', async (interaction) => {
                 });
                 savePurchases(pendingPurchases);
 
-                await interaction.channel.send(formatTransferCommand(item.priceText)).catch(console.error);
+                await interaction.channel.send(formatTransferCommand(item.amount)).catch(console.error);
             }
         }
 
