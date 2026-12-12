@@ -4,7 +4,6 @@ const {
     Client,
     GatewayIntentBits,
     ChannelType,
-    PermissionFlagsBits,
     EmbedBuilder,
     ActionRowBuilder,
     ButtonBuilder,
@@ -30,11 +29,10 @@ const CONFIG = {
     TOKEN: process.env.TOKEN.trim(),
     PREFIX: '-',
     RECIPIENT_ID: '391638472022163456',
-    FALLBACK_TRANSFER_CHANNEL_ID: '1581288518465097850',
+    TRANSFER_CHANNEL_ID: '1581288518465097850',
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474',
-    TICKET_CATEGORY_ID: '1558418350990696448',
     PROBOT_ID: '282859044593598464',
-    USE_DEDICATED_TRANSFER_CHANNEL: true,
+    POLL_INTERVAL_MS: 4000,
     INACTIVITY_MS: 30 * 60 * 1000,
     WARNING_MS: 25 * 60 * 1000,
     POST_PURCHASE_CLOSE_MS: 10 * 60 * 1000,
@@ -46,9 +44,14 @@ const CONFIG = {
     }
 };
 
-function isPurchaseTicketChannelName(name = '') {
-    const clean = String(name).trim();
-    return clean.startsWith('تذكرة-الشراء-') || clean.startsWith('🛒تذكرة-الشراء-') || clean.includes('تذكرة-الشراء-');
+function isPurchaseTicketChannel(channel) {
+    if (!channel || channel.type !== ChannelType.GuildText) return false;
+    const name = String(channel.name || '').trim();
+    return (
+        name.startsWith('تذكرة-الشراء-') ||
+        name.startsWith('🛒تذكرة-الشراء-') ||
+        name.includes('تذكرة-الشراء-')
+    );
 }
 
 function getAmountWithTax(netAmount) {
@@ -173,91 +176,29 @@ const ticketTimers = new Map();
 const pendingWelcomeChannels = new Map();
 const draftPermitSelections = new Map();
 const processedTransferMessages = new Set();
+const recentPayersInTransferChannel = new Map();
+let isScanningTransfers = false;
 
-function getTransferChannelMention(purchase) {
-    if (purchase?.transferChannelId) {
-        return `<#${purchase.transferChannelId}>`;
-    }
-    return `<#${CONFIG.FALLBACK_TRANSFER_CHANNEL_ID}>`;
+async function allowUserToWriteInTransferChannel(guild, userId) {
+    if (!guild || !userId) return;
+    const ch = await guild.channels.fetch(CONFIG.TRANSFER_CHANNEL_ID).catch(() => null);
+    if (!ch || !ch.permissionOverwrites) return;
+
+    await ch.permissionOverwrites.edit(userId, {
+        ViewChannel: true,
+        SendMessages: true,
+        ReadMessageHistory: true
+    }).catch((err) => console.error('Failed to allow write in transfer channel:', err));
 }
 
-async function setupTransferChannelForOrder(guild, ticketChannel, buyerId) {
-    if (!CONFIG.USE_DEDICATED_TRANSFER_CHANNEL) {
-        const fallbackCh = await guild.channels.fetch(CONFIG.FALLBACK_TRANSFER_CHANNEL_ID).catch(() => null);
-        if (fallbackCh?.permissionOverwrites) {
-            await fallbackCh.permissionOverwrites.edit(buyerId, {
-                ViewChannel: true,
-                SendMessages: true,
-                ReadMessageHistory: true
-            }).catch((err) => console.error('Failed to allow write in fallback transfer channel:', err));
-        }
-        return CONFIG.FALLBACK_TRANSFER_CHANNEL_ID;
-    }
+async function lockUserFromTransferChannel(guild, userId) {
+    if (!guild || !userId) return;
+    const ch = await guild.channels.fetch(CONFIG.TRANSFER_CHANNEL_ID).catch(() => null);
+    if (!ch || !ch.permissionOverwrites) return;
 
-    const ticketNumMatch = ticketChannel.name.match(/(\d+)/);
-    const suffix = ticketNumMatch ? ticketNumMatch[1] : ticketChannel.id.slice(-6);
-    const safeName = `pay-${suffix}`;
-    const parentId = ticketChannel.parentId || CONFIG.TICKET_CATEGORY_ID || null;
-
-    const created = await guild.channels.create({
-        name: safeName,
-        type: ChannelType.GuildText,
-        parent: parentId || undefined,
-        permissionOverwrites: [
-            {
-                id: guild.roles.everyone.id,
-                deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]
-            },
-            {
-                id: client.user.id,
-                allow: [
-                    PermissionFlagsBits.ViewChannel,
-                    PermissionFlagsBits.SendMessages,
-                    PermissionFlagsBits.ReadMessageHistory,
-                    PermissionFlagsBits.ManageChannels
-                ]
-            },
-            {
-                id: CONFIG.PROBOT_ID,
-                allow: [
-                    PermissionFlagsBits.ViewChannel,
-                    PermissionFlagsBits.SendMessages,
-                    PermissionFlagsBits.ReadMessageHistory
-                ]
-            },
-            {
-                id: buyerId,
-                allow: [
-                    PermissionFlagsBits.ViewChannel,
-                    PermissionFlagsBits.SendMessages,
-                    PermissionFlagsBits.ReadMessageHistory
-                ]
-            }
-        ]
+    await ch.permissionOverwrites.delete(userId).catch((err) => {
+        console.error('Failed to lock user in transfer channel:', err);
     });
-
-    return created.id;
-}
-
-async function cleanupTransferChannel(guild, purchase) {
-    if (!guild || !purchase) return;
-
-    if (purchase.transferChannelId && purchase.transferChannelId !== CONFIG.FALLBACK_TRANSFER_CHANNEL_ID) {
-        const dedicated = await guild.channels.fetch(purchase.transferChannelId).catch(() => null);
-        if (dedicated && dedicated.deletable) {
-            await dedicated.delete('إغلاق روم التحويل المؤقت').catch((err) => {
-                console.error('Failed to delete dedicated transfer channel:', err);
-            });
-        }
-        return;
-    }
-
-    const fallbackCh = await guild.channels.fetch(CONFIG.FALLBACK_TRANSFER_CHANNEL_ID).catch(() => null);
-    if (fallbackCh?.permissionOverwrites && purchase.buyerId) {
-        await fallbackCh.permissionOverwrites.delete(purchase.buyerId).catch((err) => {
-            console.error('Failed to reset fallback transfer channel permissions:', err);
-        });
-    }
 }
 
 function parseNum(str) {
@@ -288,7 +229,7 @@ function extractProBotTransferData(message) {
     const receivedAmount = receivedMatch ? parseNum(receivedMatch[1]) : null;
 
     if (!sentAmount && !receivedAmount) return null;
-    return { sentAmount, receivedAmount };
+    return { sentAmount, receivedAmount, fullText };
 }
 
 function getDraftKey(channelId, userId, rankValue) {
@@ -315,14 +256,13 @@ function schedulePostPurchaseClose(channelId, buyerId, delayMs = CONFIG.POST_PUR
     const closeTimer = setTimeout(async () => {
         ticketTimers.delete(channelId);
 
-        const purchase = pendingPurchases.get(channelId);
         pendingPurchases.delete(channelId);
         ticketOwners.delete(channelId);
         savePurchases(pendingPurchases);
 
         const channel = await client.channels.fetch(channelId).catch(() => null);
-        if (channel?.guild && purchase) {
-            await cleanupTransferChannel(channel.guild, purchase);
+        if (channel?.guild && buyerId) {
+            await lockUserFromTransferChannel(channel.guild, buyerId);
         }
 
         if (buyerId) {
@@ -377,8 +317,8 @@ function startInactivityTimer(channelId, ownerId) {
         savePurchases(pendingPurchases);
 
         const channel = await client.channels.fetch(channelId).catch(() => null);
-        if (channel?.guild && purchase) {
-            await cleanupTransferChannel(channel.guild, purchase);
+        if (channel?.guild && targetUserId) {
+            await lockUserFromTransferChannel(channel.guild, targetUserId);
         }
 
         if (targetUserId) {
@@ -434,7 +374,7 @@ function buildMainStoreEmbed(guild, mentionUserId = null) {
             { name: 'التصاريح', value: permitsText, inline: false },
             {
                 name: 'طريقة الدفع',
-                value: 'اختر القسم، راجع الملخص، ثم أكّد ليُفتح لك روم التحويل الخاص بطلبك. مهلة التذكرة 30 دقيقة.',
+                value: `اختر القسم، راجع الملخص، ثم أكّد ليُفتح لك الإرسال في <#${CONFIG.TRANSFER_CHANNEL_ID}>. مهلة التذكرة 30 دقيقة.`,
                 inline: false
             }
         )
@@ -505,11 +445,12 @@ function buildOrderSummaryView(item, selectedPermits, authorId) {
     const embed = new EmbedBuilder()
         .setColor(CONFIG.THEME.SECONDARY)
         .setTitle('تأكيد الطلب')
-        .setDescription('راجع تفاصيل الطلب قبل فتح روم التحويل الخاص بك:')
+        .setDescription('راجع تفاصيل الطلب قبل فتح إمكانية الإرسال في روم التحويل:')
         .addFields(
             { name: 'المنتج', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
             { name: 'السعر الصافي', value: `\`${item.priceText}\``, inline: true },
             { name: 'المبلغ بالضريبة (5%)', value: `\`${getAmountWithTax(item.amount)}\``, inline: true },
+            { name: 'روم التحويل', value: `<#${CONFIG.TRANSFER_CHANNEL_ID}>`, inline: true },
             { name: 'التصاريح', value: permitsText, inline: false }
         );
 
@@ -527,7 +468,7 @@ function buildOrderSummaryView(item, selectedPermits, authorId) {
     return { embeds: [embed], components: [row] };
 }
 
-function buildInvoiceEmbed(item, selectedPermits, transferChannelId) {
+function buildInvoiceEmbed(item, selectedPermits) {
     const permitsField = selectedPermits.length > 0
         ? [{ name: 'التصاريح', value: getPermitLabelsByIds(selectedPermits).join('، '), inline: false }]
         : [];
@@ -535,14 +476,14 @@ function buildInvoiceEmbed(item, selectedPermits, transferChannelId) {
     return new EmbedBuilder()
         .setColor(CONFIG.THEME.PRIMARY)
         .setTitle(`فاتورة — ${item.label}`)
-        .setDescription(`تم فتح روم التحويل الخاص بك في <#${transferChannelId}>. انسخ الأمر التالي وأرسله هناك:`)
+        .setDescription(`تم فتح الإرسال لك في <#${CONFIG.TRANSFER_CHANNEL_ID}>. انسخ الأمر التالي وأرسله هناك:`)
         .addFields(
             { name: 'المنتج', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
             { name: 'المبلغ بالضريبة', value: `\`${getAmountWithTax(item.amount)}\``, inline: true },
-            { name: 'روم التحويل', value: `<#${transferChannelId}>`, inline: true },
+            { name: 'روم التحويل', value: `<#${CONFIG.TRANSFER_CHANNEL_ID}>`, inline: true },
             ...permitsField
         )
-        .setFooter({ text: 'سيتم التسليم وإغلاق روم التحويل تلقائياً بعد التحويل' });
+        .setFooter({ text: 'سيتم التسليم وإغلاق الإرسال تلقائياً بعد التحويل' });
 }
 
 function buildThankYouEmbed(buyerId, item, grantedPermits, transferredAmountText, failedRoles) {
@@ -550,14 +491,14 @@ function buildThankYouEmbed(buyerId, item, grantedPermits, transferredAmountText
         ? `\nالتصاريح المضافة: ${getPermitLabelsByIds(grantedPermits).join('، ')}`
         : '';
     const failedLine = failedRoles.length > 0
-        ? `\nتنبيه: تعذر إضافة (${failedRoles.map((id) => `<@&${id}>`).join('، ')})، راجع ترتيب رتب البوت.`
+        ? `\nتنبيه: تعذر إضافة (${failedRoles.map((id) => `<@&${id}>`).join('، ')})، ارفع رتبة البوت فوق هذه الرتب وتأكد من صلاحية Manage Roles.`
         : '';
 
     return new EmbedBuilder()
         .setColor(CONFIG.THEME.SUCCESS)
         .setTitle('شكراً لشرائك')
         .setDescription(
-            `تم استلام التحويل وإضافة المنتج بنجاح، وإغلاق روم التحويل.\n` +
+            `تم استلام التحويل وإضافة المنتج بنجاح، وإغلاق الإرسال في روم التحويل.\n` +
             `ستُغلق هذه التذكرة تلقائياً بعد **10 دقائق**.${permitsLine}${failedLine}`
         )
         .addFields(
@@ -595,6 +536,8 @@ async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketCha
 async function fulfillPurchase(guild, channelId, purchase, transferredAmountText, modeLabel = 'تلقائي') {
     if (purchase.completedAt) return;
 
+    await lockUserFromTransferChannel(guild, purchase.buyerId);
+
     const ticketChannel = await guild.channels.fetch(channelId).catch(() => null);
     const member = await guild.members.fetch(purchase.buyerId).catch(() => null);
     const rolesToAdd = [
@@ -624,8 +567,6 @@ async function fulfillPurchase(guild, channelId, purchase, transferredAmountText
         await sendPurchaseLog(guild, purchase.buyerId, purchase.item, grantedPermits, ticketChannel, modeLabel);
     }
 
-    await cleanupTransferChannel(guild, purchase);
-
     pendingPurchases.set(channelId, {
         ...purchase,
         completedAt: Date.now()
@@ -637,6 +578,7 @@ async function fulfillPurchase(guild, channelId, purchase, transferredAmountText
 
 async function handleProBotMessage(message) {
     if (!message.guild) return;
+    if (message.channel.id !== CONFIG.TRANSFER_CHANNEL_ID) return;
     if (message.author?.id !== CONFIG.PROBOT_ID) return;
 
     const transferData = extractProBotTransferData(message);
@@ -646,19 +588,26 @@ async function handleProBotMessage(message) {
     const msgKey = `${message.id}_${sentAmount || ''}_${receivedAmount || ''}`;
     if (processedTransferMessages.has(msgKey)) return;
 
-    const matchingEntries = Array.from(pendingPurchases.entries()).filter(([, p]) => {
-        if (p.completedAt) return false;
-        const expectedChannelId = p.transferChannelId || CONFIG.FALLBACK_TRANSFER_CHANNEL_ID;
-        return message.channel.id === expectedChannelId;
-    });
+    const now = Date.now();
+    const entries = Array.from(pendingPurchases.entries())
+        .filter(([, p]) => !p.completedAt)
+        .sort((a, b) => {
+            const tA = recentPayersInTransferChannel.get(a[1].buyerId) || 0;
+            const tB = recentPayersInTransferChannel.get(b[1].buyerId) || 0;
+            const activeA = now - tA < 180000 ? tA : 0;
+            const activeB = now - tB < 180000 ? tB : 0;
+            return activeB - activeA;
+        });
 
-    if (matchingEntries.length === 0) return;
+    if (entries.length === 0) return;
 
-    console.log(`[Transfer Check] ch=${message.channel.id} sent=${sentAmount} received=${receivedAmount} candidates=${matchingEntries.length}`);
+    console.log(`[Transfer Match Attempt] msgId=${message.id} sent=${sentAmount} received=${receivedAmount} pending=${entries.length}`);
 
-    let matched = false;
+    for (const [channelId, purchase] of entries) {
+        if (purchase.createdAt && message.createdTimestamp + 5000 < purchase.createdAt) {
+            continue;
+        }
 
-    for (const [channelId, purchase] of matchingEntries) {
         const netAmount = purchase.item.amount;
         const taxedAmount = getAmountWithTax(netAmount);
 
@@ -667,8 +616,8 @@ async function handleProBotMessage(message) {
             (receivedAmount !== null && (receivedAmount === netAmount || receivedAmount === taxedAmount));
 
         if (isMatch) {
-            matched = true;
             processedTransferMessages.add(msgKey);
+            recentPayersInTransferChannel.delete(purchase.buyerId);
             const displayAmount = (receivedAmount || sentAmount).toLocaleString();
             await fulfillPurchase(
                 message.guild,
@@ -680,18 +629,32 @@ async function handleProBotMessage(message) {
             break;
         }
     }
+}
 
-    if (!matched) {
-        processedTransferMessages.add(msgKey);
-        const reported = receivedAmount || sentAmount;
-        await message.channel.send({
-            embeds: [
-                new EmbedBuilder()
-                    .setColor(CONFIG.THEME.SECONDARY)
-                    .setTitle('تحويل غير مطابق للمبلغ المطلوب')
-                    .setDescription(`وصل تحويل بقيمة \`${reported.toLocaleString()}\` Credits وهو لا يطابق قيمة الطلب المطلوب.`)
-            ]
-        }).catch(() => {});
+async function pollTransferChannelForPendingOrders() {
+    if (isScanningTransfers) return;
+    const activeEntries = Array.from(pendingPurchases.entries()).filter(([, p]) => !p.completedAt);
+    if (activeEntries.length === 0) return;
+
+    isScanningTransfers = true;
+    try {
+        const transferCh = await client.channels.fetch(CONFIG.TRANSFER_CHANNEL_ID).catch(() => null);
+        if (!transferCh || !transferCh.isTextBased()) return;
+
+        const messages = await transferCh.messages.fetch({ limit: 15 }).catch(() => null);
+        if (!messages) return;
+
+        const ordered = Array.from(messages.values()).reverse();
+        for (const msg of ordered) {
+            if (!msg.author.bot && msg.content?.trim().toLowerCase().startsWith('!cr')) {
+                recentPayersInTransferChannel.set(msg.author.id, msg.createdTimestamp);
+            }
+            if (msg.author.id === CONFIG.PROBOT_ID) {
+                await handleProBotMessage(msg);
+            }
+        }
+    } finally {
+        isScanningTransfers = false;
     }
 }
 
@@ -701,7 +664,7 @@ async function sendTicketWelcome(channel, ownerId) {
         pendingWelcomeChannels.delete(channel.id);
     }
 
-    if (!isPurchaseTicketChannelName(channel.name)) {
+    if (!isPurchaseTicketChannel(channel)) {
         return;
     }
 
@@ -722,8 +685,7 @@ async function sendTicketWelcome(channel, ownerId) {
 
 client.on('channelCreate', async (channel) => {
     if (!channel.guild) return;
-    if (channel.type !== ChannelType.GuildText) return;
-    if (!isPurchaseTicketChannelName(channel.name)) return;
+    if (!isPurchaseTicketChannel(channel)) return;
 
     const fallbackTimeout = setTimeout(async () => {
         pendingWelcomeChannels.delete(channel.id);
@@ -751,12 +713,18 @@ client.once('ready', async () => {
 
     for (const [channelId, purchase] of pendingPurchases.entries()) {
         startInactivityTimer(channelId, purchase.buyerId);
+        const ch = await client.channels.fetch(channelId).catch(() => null);
+        if (ch?.guild && !purchase.completedAt) {
+            await allowUserToWriteInTransferChannel(ch.guild, purchase.buyerId);
+        }
     }
+
+    setInterval(pollTransferChannelForPendingOrders, CONFIG.POLL_INTERVAL_MS);
 });
 
 client.on('messageUpdate', async (_oldMessage, newMessage) => {
     const msg = newMessage.partial ? await newMessage.fetch().catch(() => null) : newMessage;
-    if (msg) {
+    if (msg && msg.channel.id === CONFIG.TRANSFER_CHANNEL_ID && msg.author?.id === CONFIG.PROBOT_ID) {
         await handleProBotMessage(msg);
     }
 });
@@ -764,10 +732,16 @@ client.on('messageUpdate', async (_oldMessage, newMessage) => {
 client.on('messageCreate', async (message) => {
     if (!message.guild) return;
 
+    if (!message.author.bot && message.channel.id === CONFIG.TRANSFER_CHANNEL_ID) {
+        if (message.content.trim().toLowerCase().startsWith('!cr')) {
+            recentPayersInTransferChannel.set(message.author.id, Date.now());
+        }
+    }
+
     if (
         message.author.bot &&
         message.author.id !== client.user.id &&
-        isPurchaseTicketChannelName(message.channel.name) &&
+        isPurchaseTicketChannel(message.channel) &&
         pendingWelcomeChannels.has(message.channel.id)
     ) {
         const mentionMatch = message.content.match(/<@!?(\d+)>/);
@@ -781,7 +755,7 @@ client.on('messageCreate', async (message) => {
         }
     }
 
-    if (message.author.id === CONFIG.PROBOT_ID) {
+    if (message.channel.id === CONFIG.TRANSFER_CHANNEL_ID && message.author.id === CONFIG.PROBOT_ID) {
         await handleProBotMessage(message);
         return;
     }
@@ -827,7 +801,7 @@ client.on('messageCreate', async (message) => {
                         { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
                         { name: 'المنتج', value: purchase.item.label, inline: true },
                         { name: 'المبلغ بالضريبة', value: `\`${getAmountWithTax(purchase.item.amount)}\``, inline: true },
-                        { name: 'روم التحويل', value: getTransferChannelMention(purchase), inline: true },
+                        { name: 'روم التحويل', value: `<#${CONFIG.TRANSFER_CHANNEL_ID}>`, inline: true },
                         { name: 'التصاريح', value: permitsInfo, inline: false }
                     )
             ]
@@ -847,12 +821,14 @@ client.on('messageCreate', async (message) => {
         clearTicketTimer(message.channel.id);
         pendingPurchases.delete(message.channel.id);
         savePurchases(pendingPurchases);
-        await cleanupTransferChannel(message.guild, purchase);
+        await lockUserFromTransferChannel(message.guild, purchase.buyerId);
 
-        await message.reply({ content: `تم إلغاء طلب **${purchase.item.label}** وإغلاق روم التحويل.` });
+        await message.reply({ content: `تم إلغاء طلب **${purchase.item.label}** وإغلاق الإرسال عنك في روم التحويل.` });
     }
 
     if (command === 'فحص') {
+        await pollTransferChannelForPendingOrders();
+
         if (pendingPurchases.size === 0) {
             return message.reply({ content: 'لا توجد طلبات معلقة حالياً.' });
         }
@@ -860,7 +836,7 @@ client.on('messageCreate', async (message) => {
         const lines = [];
         for (const [chId, p] of pendingPurchases.entries()) {
             const stateLabel = p.completedAt ? 'مكتمل (بانتظار إغلاق 10 دقائق)' : 'بانتظار التحويل';
-            lines.push(`• <#${chId}> (\`${chId}\`) — <@${p.buyerId}> — **${p.item.label}** — ${getTransferChannelMention(p)} — *${stateLabel}*`);
+            lines.push(`• <#${chId}> (\`${chId}\`) — <@${p.buyerId}> — **${p.item.label}** — *${stateLabel}*`);
         }
 
         await message.reply({
@@ -1047,15 +1023,11 @@ client.on('interactionCreate', async (interaction) => {
 
                 pendingConfirmations.delete(confirmKey);
 
-                const transferChannelId = await setupTransferChannelForOrder(
-                    interaction.guild,
-                    interaction.channel,
-                    interaction.user.id
-                );
+                await allowUserToWriteInTransferChannel(interaction.guild, interaction.user.id);
 
                 await interaction.update({
                     content: null,
-                    embeds: [buildInvoiceEmbed(item, selectedPermits, transferChannelId)],
+                    embeds: [buildInvoiceEmbed(item, selectedPermits)],
                     components: []
                 });
 
@@ -1066,23 +1038,9 @@ client.on('interactionCreate', async (interaction) => {
                     buyerId: interaction.user.id,
                     item,
                     selectedPermits,
-                    transferChannelId
+                    createdAt: Date.now()
                 });
                 savePurchases(pendingPurchases);
-
-                const transferCh = await interaction.guild.channels.fetch(transferChannelId).catch(() => null);
-                if (transferCh && transferCh.isTextBased()) {
-                    await transferCh.send({
-                        content: `<@${interaction.user.id}>`,
-                        embeds: [
-                            new EmbedBuilder()
-                                .setColor(CONFIG.THEME.SECONDARY)
-                                .setTitle('أمر التحويل')
-                                .setDescription(`أرسل الأمر التالي هنا لإتمام شراء **${item.label}**:`)
-                        ]
-                    }).catch(() => {});
-                    await transferCh.send(formatTransferCommand(item.amount)).catch(console.error);
-                }
 
                 await interaction.channel.send(formatTransferCommand(item.amount)).catch(console.error);
             }
