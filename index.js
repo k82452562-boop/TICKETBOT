@@ -32,7 +32,7 @@ const CONFIG = {
     TRANSFER_CHANNEL_ID: '1581288518465097850',
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474',
     PROBOT_ID: '282859044593598464',
-    POLL_INTERVAL_MS: 4000,
+    POLL_INTERVAL_MS: 2000,
     INACTIVITY_MS: 30 * 60 * 1000,
     WARNING_MS: 25 * 60 * 1000,
     POST_PURCHASE_CLOSE_MS: 10 * 60 * 1000,
@@ -221,6 +221,12 @@ function extractProBotTransferData(message) {
     }
 
     const fullText = parts.join('\n');
+
+    // تجاهل رسالة التأكيد المبدئية قبل الضغط على تأكيد
+    if (/يستلم|رصيدك بعد التحويل|الضريبة\s*\(5%\)/i.test(fullText) && !/Sent\s+[\d,]+\s+Credits/i.test(fullText)) {
+        return null;
+    }
+
     const sentMatch = fullText.match(/Sent\s+([\d,]+)\s+Credits/i);
     const receivedMatch = fullText.match(/received\s+([\d,]+)\s+after/i);
     const legacyMatch = fullText.match(/has transferred\s+`?\$?([\d,]+)`?/i);
@@ -229,7 +235,7 @@ function extractProBotTransferData(message) {
     const receivedAmount = receivedMatch ? parseNum(receivedMatch[1]) : null;
 
     if (!sentAmount && !receivedAmount) return null;
-    return { sentAmount, receivedAmount, fullText };
+    return { sentAmount, receivedAmount };
 }
 
 function getDraftKey(channelId, userId, rankValue) {
@@ -491,7 +497,7 @@ function buildThankYouEmbed(buyerId, item, grantedPermits, transferredAmountText
         ? `\nالتصاريح المضافة: ${getPermitLabelsByIds(grantedPermits).join('، ')}`
         : '';
     const failedLine = failedRoles.length > 0
-        ? `\nتنبيه: تعذر إضافة (${failedRoles.map((id) => `<@&${id}>`).join('، ')})، ارفع رتبة البوت فوق هذه الرتب وتأكد من صلاحية Manage Roles.`
+        ? `\nتنبيه: تعذر إضافة (${failedRoles.map((id) => `<@&${id}>`).join('، ')})، راجع ترتيب رتب البوت وصلاحية Manage Roles.`
         : '';
 
     return new EmbedBuilder()
@@ -576,9 +582,11 @@ async function fulfillPurchase(guild, channelId, purchase, transferredAmountText
     schedulePostPurchaseClose(channelId, purchase.buyerId, CONFIG.POST_PURCHASE_CLOSE_MS);
 }
 
-async function handleProBotMessage(message) {
-    if (!message.guild) return;
-    if (message.channel.id !== CONFIG.TRANSFER_CHANNEL_ID) return;
+async function handleProBotMessage(rawMessage) {
+    if (!rawMessage) return;
+    const message = rawMessage.partial ? await rawMessage.fetch().catch(() => null) : rawMessage;
+    if (!message || !message.guild) return;
+    if (message.channel?.id !== CONFIG.TRANSFER_CHANNEL_ID) return;
     if (message.author?.id !== CONFIG.PROBOT_ID) return;
 
     const transferData = extractProBotTransferData(message);
@@ -601,13 +609,7 @@ async function handleProBotMessage(message) {
 
     if (entries.length === 0) return;
 
-    console.log(`[Transfer Match Attempt] msgId=${message.id} sent=${sentAmount} received=${receivedAmount} pending=${entries.length}`);
-
     for (const [channelId, purchase] of entries) {
-        if (purchase.createdAt && message.createdTimestamp + 5000 < purchase.createdAt) {
-            continue;
-        }
-
         const netAmount = purchase.item.amount;
         const taxedAmount = getAmountWithTax(netAmount);
 
@@ -723,10 +725,7 @@ client.once('ready', async () => {
 });
 
 client.on('messageUpdate', async (_oldMessage, newMessage) => {
-    const msg = newMessage.partial ? await newMessage.fetch().catch(() => null) : newMessage;
-    if (msg && msg.channel.id === CONFIG.TRANSFER_CHANNEL_ID && msg.author?.id === CONFIG.PROBOT_ID) {
-        await handleProBotMessage(msg);
-    }
+    await handleProBotMessage(newMessage);
 });
 
 client.on('messageCreate', async (message) => {
