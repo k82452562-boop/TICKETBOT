@@ -1,10 +1,11 @@
 {
   "name": "store-transfer-bot",
-  "version": "1.0.0",
-  "description": "Discord store and automatic ProBot transfer verification bot",
+  "version": "2.0.0",
+  "description": "Al-Nadhim Discord store and secure ProBot transfer verification bot",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "check": "node --check index.js"
   },
   "dependencies": {
     "discord.js": "^14.16.3"

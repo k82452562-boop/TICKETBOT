@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const {
     Client,
     GatewayIntentBits,
@@ -8,7 +9,8 @@ const {
     ActionRowBuilder,
     ButtonBuilder,
     ButtonStyle,
-    StringSelectMenuBuilder
+    StringSelectMenuBuilder,
+    PermissionFlagsBits
 } = require('discord.js');
 
 if (!process.env.TOKEN || !process.env.TOKEN.trim()) {
@@ -28,19 +30,24 @@ const client = new Client({
 const CONFIG = {
     TOKEN: process.env.TOKEN.trim(),
     PREFIX: '-',
+    BOT_OWNER_ID: '391638472022163456',
     RECIPIENT_ID: '391638472022163456',
     TRANSFER_CHANNEL_ID: '1581288518465097850',
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474',
-    PROBOT_ID: '282859044593598464',
+    PROBOT_ID: (process.env.PROBOT_ID || '282859044593598464').trim(),
+    ADMIN_ROLE_IDS: (process.env.ADMIN_ROLE_IDS || '1567062184004026488').split(',').map((id) => id.trim()).filter(Boolean),
+    TRANSFER_INTENT_TTL_MS: 3 * 60 * 1000,
+    MAX_PURCHASE_HISTORY: 5000,
+    MAX_PROCESSED_TRANSFERS: 3000,
     POLL_INTERVAL_MS: 2000,
     INACTIVITY_MS: 30 * 60 * 1000,
     WARNING_MS: 25 * 60 * 1000,
     POST_PURCHASE_CLOSE_MS: 10 * 60 * 1000,
     POST_PURCHASE_DM: 'شكرا لك و اذا تريد الشراء مره اخرى او احد التصاريح قم بفتح تذكرة اخرى',
     THEME: {
-        PRIMARY: '#111214',
-        SECONDARY: '#1E1F22',
-        SUCCESS: '#18191C'
+        PRIMARY: '#B8A27A',
+        SECONDARY: '#202126',
+        SUCCESS: '#3A9D75'
     }
 };
 
@@ -142,42 +149,158 @@ const ITEMS = {
     ]
 };
 
-const ALL_ITEMS = [...ITEMS.ranks, ...ITEMS.permits];
 const STORAGE_FILE = path.join(__dirname, 'purchases.json');
+const HISTORY_FILE = path.join(__dirname, 'purchase-history.json');
+const PROCESSED_FILE = path.join(__dirname, 'processed-transfers.json');
+const CATALOG_FILE = path.join(__dirname, 'store-catalog.json');
+const SETTINGS_FILE = path.join(__dirname, 'store-settings.json');
+
+const ALL_ITEMS = [...ITEMS.ranks, ...ITEMS.permits];
+
+// Restore administrator-managed prices while keeping product and role IDs fixed.
+const savedCatalog = readJsonFile(CATALOG_FILE, {});
+for (const item of ALL_ITEMS) {
+    const saved = savedCatalog[item.value];
+    if (saved && Number.isSafeInteger(Number(saved.amount)) && Number(saved.amount) > 0) {
+        item.amount = Number(saved.amount);
+        item.priceText = saved.priceText || `${(item.amount / 1_000_000).toLocaleString('en-US')}m`;
+    }
+}
+const storeSettings = readJsonFile(SETTINGS_FILE, { enabled: true });
+if (typeof storeSettings.enabled !== 'boolean') storeSettings.enabled = true;
+
+
+function readJsonFile(filePath, fallbackValue) {
+    try {
+        if (!fs.existsSync(filePath)) {
+            fs.writeFileSync(filePath, JSON.stringify(fallbackValue, null, 2));
+            return fallbackValue;
+        }
+        const raw = fs.readFileSync(filePath, 'utf8');
+        return raw.trim() ? JSON.parse(raw) : fallbackValue;
+    } catch (err) {
+        console.error(`Error reading ${path.basename(filePath)}:`, err);
+        return fallbackValue;
+    }
+}
+
+function writeJsonFile(filePath, value) {
+    try {
+        const tempPath = `${filePath}.tmp`;
+        fs.writeFileSync(tempPath, JSON.stringify(value, null, 2));
+        fs.renameSync(tempPath, filePath);
+        return true;
+    } catch (err) {
+        console.error(`Error saving ${path.basename(filePath)}:`, err);
+        return false;
+    }
+}
 
 function loadPurchases() {
-    try {
-        if (!fs.existsSync(STORAGE_FILE)) {
-            fs.writeFileSync(STORAGE_FILE, JSON.stringify({}, null, 2));
-            return new Map();
-        }
-        const raw = fs.readFileSync(STORAGE_FILE, 'utf8');
-        const data = JSON.parse(raw || '{}');
-        return new Map(Object.entries(data));
-    } catch (err) {
-        console.error('Error loading purchases.json:', err);
-        return new Map();
-    }
+    const data = readJsonFile(STORAGE_FILE, {});
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return new Map();
+    return new Map(Object.entries(data));
 }
 
 function savePurchases(map) {
-    try {
-        const obj = Object.fromEntries(map.entries());
-        fs.writeFileSync(STORAGE_FILE, JSON.stringify(obj, null, 2));
-    } catch (err) {
-        console.error('Error saving purchases.json:', err);
+    return writeJsonFile(STORAGE_FILE, Object.fromEntries(map.entries()));
+}
+
+function loadPurchaseHistory() {
+    const data = readJsonFile(HISTORY_FILE, []);
+    return Array.isArray(data) ? data : [];
+}
+
+function savePurchaseHistory() {
+    if (purchaseHistory.length > CONFIG.MAX_PURCHASE_HISTORY) {
+        purchaseHistory.splice(0, purchaseHistory.length - CONFIG.MAX_PURCHASE_HISTORY);
     }
+    writeJsonFile(HISTORY_FILE, purchaseHistory);
+}
+
+function loadProcessedTransfers() {
+    const data = readJsonFile(PROCESSED_FILE, []);
+    return Array.isArray(data) ? data.filter((id) => typeof id === 'string') : [];
+}
+
+function saveProcessedTransfers() {
+    const values = Array.from(processedTransferMessages).slice(-CONFIG.MAX_PROCESSED_TRANSFERS);
+    writeJsonFile(PROCESSED_FILE, values);
 }
 
 const pendingPurchases = loadPurchases();
+const purchaseHistory = loadPurchaseHistory();
 const pendingConfirmations = new Map();
 const ticketOwners = new Map();
 const ticketTimers = new Map();
 const pendingWelcomeChannels = new Map();
 const draftPermitSelections = new Map();
-const processedTransferMessages = new Set();
-const recentPayersInTransferChannel = new Map();
+const processedTransferMessages = new Set(loadProcessedTransfers());
+const recentTransferCommands = new Map();
+const fulfillmentLocks = new Set();
 let isScanningTransfers = false;
+
+function createOrderId() {
+    return `NZ-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+function isStoreAdmin(member) {
+    if (!member) return false;
+    if (
+        member.permissions?.has(PermissionFlagsBits.Administrator) ||
+        member.permissions?.has(PermissionFlagsBits.ManageGuild)
+    ) return true;
+    return CONFIG.ADMIN_ROLE_IDS.some((roleId) => member.roles?.cache?.has(roleId));
+}
+
+function cleanExpiredTransferCommands(now = Date.now()) {
+    for (const [userId, intent] of recentTransferCommands.entries()) {
+        if (now - intent.timestamp > CONFIG.TRANSFER_INTENT_TTL_MS) {
+            recentTransferCommands.delete(userId);
+        }
+    }
+}
+
+function extractTransferCommand(message) {
+    const content = String(message?.content || '').trim();
+    if (!/^!cr(?:\s|$)/i.test(content)) return null;
+
+    const explicitMatch = content.match(/^!cr\s+(?:<@!?(\d{15,22})>|(\d{15,22}))\s+([\d,]+)/i);
+    const trailingAmountMatch = content.match(/(?:^|\s)([\d,]+)\s*$/);
+    const mentionedUserId = message.mentions?.users?.first?.()?.id || null;
+
+    const recipientId = explicitMatch?.[1] || explicitMatch?.[2] || mentionedUserId;
+    const amount = parseNum(explicitMatch?.[3] || trailingAmountMatch?.[1]);
+
+    if (!amount || !recipientId) return null;
+
+    return {
+        userId: message.author.id,
+        recipientId,
+        amount,
+        timestamp: message.createdTimestamp || Date.now(),
+        messageId: message.id
+    };
+}
+
+function rememberTransferCommand(message) {
+    if (!message || message.author?.bot || message.channel?.id !== CONFIG.TRANSFER_CHANNEL_ID) return;
+    const intent = extractTransferCommand(message);
+    if (!intent) return;
+
+    if (intent.recipientId !== CONFIG.RECIPIENT_ID) {
+        console.warn(`[TRANSFER] Ignored command from ${intent.userId}: unexpected recipient ${intent.recipientId}`);
+        return;
+    }
+
+    recentTransferCommands.set(intent.userId, intent);
+    cleanExpiredTransferCommands();
+}
+
+function appendPurchaseHistory(record) {
+    purchaseHistory.push(record);
+    savePurchaseHistory();
+}
 
 async function allowUserToWriteInTransferChannel(guild, userId) {
     if (!guild || !userId) return;
@@ -202,42 +325,117 @@ async function lockUserFromTransferChannel(guild, userId) {
 }
 
 function parseNum(str) {
-    if (!str) return null;
-    const num = parseInt(String(str).replace(/,/g, '').trim(), 10);
-    return Number.isNaN(num) ? null : num;
+    if (str === null || str === undefined) return null;
+    const normalized = String(str).replace(/[,\s]/g, '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+    const num = Number(normalized);
+    return Number.isSafeInteger(num) && num >= 0 ? num : null;
 }
 
-function extractProBotTransferData(message) {
+function getMessageSearchText(message) {
     const parts = [];
-    if (message.content) parts.push(message.content);
+    if (message?.content) parts.push(message.content);
 
-    for (const emb of message.embeds || []) {
-        if (emb.title) parts.push(emb.title);
-        if (emb.description) parts.push(emb.description);
-        for (const f of emb.fields || []) {
-            if (f.name) parts.push(f.name);
-            if (f.value) parts.push(f.value);
+    for (const embed of message?.embeds || []) {
+        const data = typeof embed.toJSON === 'function' ? embed.toJSON() : embed;
+        if (data.title) parts.push(data.title);
+        if (data.description) parts.push(data.description);
+        if (data.author?.name) parts.push(data.author.name);
+        if (data.footer?.text) parts.push(data.footer.text);
+        for (const field of data.fields || []) {
+            if (field.name) parts.push(field.name);
+            if (field.value) parts.push(field.value);
         }
     }
 
-    const fullText = parts.join('\n');
-
-    // تجاهل رسالة التأكيد المبدئية قبل الضغط على تأكيد
-    if (/يستلم|رصيدك بعد التحويل|الضريبة\s*\(5%\)/i.test(fullText) && !/Sent\s+[\d,]+\s+Credits/i.test(fullText)) {
-        return null;
-    }
-
-    const sentMatch = fullText.match(/Sent\s+([\d,]+)\s+Credits/i);
-    const receivedMatch = fullText.match(/received\s+([\d,]+)\s+after/i);
-    const legacyMatch = fullText.match(/has transferred\s+`?\$?([\d,]+)`?/i);
-
-    const sentAmount = sentMatch ? parseNum(sentMatch[1]) : (legacyMatch ? parseNum(legacyMatch[1]) : null);
-    const receivedAmount = receivedMatch ? parseNum(receivedMatch[1]) : null;
-
-    if (!sentAmount && !receivedAmount) return null;
-    return { sentAmount, receivedAmount };
+    return parts.join('\n').replace(/\u00a0/g, ' ');
 }
 
+function extractRecipientId(text) {
+    const patterns = [
+        /(?:to|إلى|لـ|ل)\s*<@!?(\d{15,22})>/i,
+        /(?:to|إلى|لـ|ل)\s*(\d{15,22})/i
+    ];
+    for (const pattern of patterns) {
+        const match = String(text || '').match(pattern);
+        if (match) return match[1];
+    }
+    return null;
+}
+
+function extractProBotTransferData(message) {
+    const fullText = getMessageSearchText(message);
+    if (!fullText) return null;
+
+    // تجاهل رسائل المعاينة/التأكيد التي لم يتم تنفيذ التحويل فيها.
+    if (
+        /هل\s*تريد\s*التحويل|تأكيد\s*التحويل|confirm\s+transfer|رصيدك\s+بعد\s+التحويل/i.test(fullText) &&
+        !/(?:Sent|They\s+received|received)\s+[\d,]+/i.test(fullText)
+    ) return null;
+
+    const sentPatterns = [
+        /(?:Sent|أرسل(?:ت)?)\s*[:：]?\s*([\d,]+)\s*(?:Credits|Credit|كريدت|رصيد)/i,
+        /has\s+transferred\s+`?\$?([\d,]+)`?/i,
+        /حوّل(?:ت)?\s+([\d,]+)/i
+    ];
+    const receivedPatterns = [
+        /(?:They\s+received|received|استلم(?:وا|ت)?|وصل(?:ه|هم))\s*[:：]?\s*([\d,]+)\s*(?:Credits|Credit)?\s*(?:after|following|بعد)/i,
+        /(?:المبلغ\s+المستلم|المستلم)\s*[:：]?\s*([\d,]+)/i
+    ];
+
+    let sentAmount = null;
+    let receivedAmount = null;
+
+    for (const pattern of sentPatterns) {
+        const match = fullText.match(pattern);
+        if (match) {
+            sentAmount = parseNum(match[1]);
+            if (sentAmount !== null) break;
+        }
+    }
+
+    for (const pattern of receivedPatterns) {
+        const match = fullText.match(pattern);
+        if (match) {
+            receivedAmount = parseNum(match[1]);
+            if (receivedAmount !== null) break;
+        }
+    }
+
+    if (sentAmount === null && receivedAmount === null) return null;
+
+    return {
+        sentAmount,
+        receivedAmount,
+        recipientId: extractRecipientId(fullText),
+        rawText: fullText
+    };
+}
+
+function findMatchingTransferIntent(transferData, message) {
+    const now = message.createdTimestamp || Date.now();
+    cleanExpiredTransferCommands(now);
+
+    if (transferData.recipientId && transferData.recipientId !== CONFIG.RECIPIENT_ID) {
+        return { error: 'recipient_mismatch' };
+    }
+
+    const candidates = Array.from(recentTransferCommands.values()).filter((intent) => {
+        const age = now - intent.timestamp;
+        if (age < -5000 || age > CONFIG.TRANSFER_INTENT_TTL_MS) return false;
+        if (intent.recipientId !== CONFIG.RECIPIENT_ID) return false;
+        if (transferData.sentAmount === null || intent.amount !== transferData.sentAmount) return false;
+        return true;
+    });
+
+    if (message.reference?.messageId) {
+        const referenced = candidates.find((intent) => intent.messageId === message.reference.messageId);
+        if (referenced) return { candidates: [referenced] };
+    }
+
+    if (candidates.length === 0) return { error: 'no_matching_command' };
+    candidates.sort((a, b) => Math.abs(now - a.timestamp) - Math.abs(now - b.timestamp));
+    return { candidates };
+}
 function getDraftKey(channelId, userId, rankValue) {
     return `${channelId}_${userId}_${rankValue}`;
 }
@@ -344,7 +542,7 @@ function startInactivityTimer(channelId, ownerId) {
 
 function hasActivePurchaseInOtherChannel(userId, currentChannelId) {
     for (const [chId, p] of pendingPurchases.entries()) {
-        if (p.buyerId === userId && chId !== currentChannelId) {
+        if (p.buyerId === userId && !p.completedAt && chId !== currentChannelId) {
             return chId;
         }
     }
@@ -474,7 +672,7 @@ function buildOrderSummaryView(item, selectedPermits, authorId) {
     return { embeds: [embed], components: [row] };
 }
 
-function buildInvoiceEmbed(item, selectedPermits) {
+function buildInvoiceEmbed(item, selectedPermits, orderId = null) {
     const permitsField = selectedPermits.length > 0
         ? [{ name: 'التصاريح', value: getPermitLabelsByIds(selectedPermits).join('، '), inline: false }]
         : [];
@@ -484,8 +682,9 @@ function buildInvoiceEmbed(item, selectedPermits) {
         .setTitle(`فاتورة — ${item.label}`)
         .setDescription(`تم فتح الإرسال لك في <#${CONFIG.TRANSFER_CHANNEL_ID}>. انسخ الأمر التالي وأرسله هناك:`)
         .addFields(
+            { name: 'رقم الطلب', value: `\`${orderId || 'سيتم إنشاؤه'}\``, inline: true },
             { name: 'المنتج', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
-            { name: 'المبلغ بالضريبة', value: `\`${getAmountWithTax(item.amount)}\``, inline: true },
+            { name: 'المبلغ بالضريبة', value: `\`${getAmountWithTax(item.amount).toLocaleString()}\``, inline: true },
             { name: 'روم التحويل', value: `<#${CONFIG.TRANSFER_CHANNEL_ID}>`, inline: true },
             ...permitsField
         )
@@ -504,7 +703,7 @@ function buildThankYouEmbed(buyerId, item, grantedPermits, transferredAmountText
         .setColor(CONFIG.THEME.SUCCESS)
         .setTitle('شكراً لشرائك')
         .setDescription(
-            `تم استلام التحويل وإضافة المنتج بنجاح، وإغلاق الإرسال في روم التحويل.\n` +
+            `تم استلام التحويل وتنفيذ محاولة التسليم، وإغلاق الإرسال في روم التحويل.\n` +
             `ستُغلق هذه التذكرة تلقائياً بعد **10 دقائق**.${permitsLine}${failedLine}`
         )
         .addFields(
@@ -515,71 +714,194 @@ function buildThankYouEmbed(buyerId, item, grantedPermits, transferredAmountText
         .setFooter({ text: 'إغلاق التذكرة بعد 10 دقائق' });
 }
 
-async function sendPurchaseLog(guild, buyerId, item, grantedPermitIds, ticketChannel, modeLabel = 'تلقائي') {
+async function sendPurchaseLog(guild, buyerId, item, grantedRoleIds, ticketChannel, modeLabel = 'تلقائي', details = {}) {
     const logChannel = await guild.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
     if (!logChannel) return;
 
-    const permitsDisplay = grantedPermitIds && grantedPermitIds.length > 0
-        ? getPermitLabelsByIds(grantedPermitIds).join('\n')
+    const grantedDisplay = grantedRoleIds?.length
+        ? grantedRoleIds.map((id) => `<@&${id}>`).join('\n')
+        : 'لا يوجد';
+    const failedDisplay = details.failedRoles?.length
+        ? details.failedRoles.map((id) => `<@&${id}>`).join('\n')
         : 'لا يوجد';
 
     const logEmbed = new EmbedBuilder()
         .setColor(CONFIG.THEME.PRIMARY)
         .setTitle('سجل شراء مكتمل')
         .addFields(
+            { name: 'رقم الطلب', value: `\`${details.orderId || 'غير متوفر'}\``, inline: true },
             { name: 'المشتري', value: `<@${buyerId}> (\`${buyerId}\`)`, inline: true },
             { name: 'المنتج', value: `${item.label} (<@&${item.roleId}>)`, inline: true },
-            { name: 'المبلغ بالضريبة', value: `\`${getAmountWithTax(item.amount)}\``, inline: true },
-            { name: 'التصاريح', value: permitsDisplay, inline: false },
+            { name: 'المبلغ المستلم', value: `\`${details.transferredAmountText || getAmountWithTax(item.amount)}\``, inline: true },
+            { name: 'التصاريح/الرتب المضافة', value: grantedDisplay, inline: false },
+            { name: 'رتب تعذر إضافتها', value: failedDisplay, inline: false },
             { name: 'طريقة التسليم', value: modeLabel, inline: true },
-            { name: 'التذكرة', value: `\`${ticketChannel.name}\` (\`${ticketChannel.id}\`)`, inline: true }
+            { name: 'التذكرة', value: ticketChannel ? `\`${ticketChannel.name}\` (\`${ticketChannel.id}\`)` : 'التذكرة غير متاحة', inline: true },
+            { name: 'رسالة التحويل', value: details.transferMessageId ? `\`${details.transferMessageId}\`` : 'تسليم يدوي', inline: false }
         )
         .setTimestamp();
 
     await logChannel.send({ embeds: [logEmbed] }).catch(console.error);
 }
 
-async function fulfillPurchase(guild, channelId, purchase, transferredAmountText, modeLabel = 'تلقائي') {
-    if (purchase.completedAt) return;
+async function fulfillPurchase(guild, channelId, purchase, transferredAmountText, modeLabel = 'تلقائي', transferMessageId = null) {
+    if (!purchase || purchase.completedAt || fulfillmentLocks.has(channelId)) return false;
 
-    await lockUserFromTransferChannel(guild, purchase.buyerId);
-
-    const ticketChannel = await guild.channels.fetch(channelId).catch(() => null);
-    const member = await guild.members.fetch(purchase.buyerId).catch(() => null);
-    const rolesToAdd = [
-        purchase.item.roleId,
-        ...(purchase.selectedPermits || [])
-    ];
-
-    const failedRoles = [];
-    if (member) {
-        for (const rId of rolesToAdd) {
-            await member.roles.add(rId).catch((err) => {
-                console.error(`Failed to add role ${rId}:`, err);
-                failedRoles.push(rId);
-            });
-        }
-    } else {
-        failedRoles.push(purchase.item.roleId);
-    }
-
-    const grantedPermits = purchase.selectedPermits || [];
-
-    if (ticketChannel) {
-        await ticketChannel.send({
-            content: `<@${purchase.buyerId}>`,
-            embeds: [buildThankYouEmbed(purchase.buyerId, purchase.item, grantedPermits, transferredAmountText, failedRoles)]
-        }).catch(() => {});
-        await sendPurchaseLog(guild, purchase.buyerId, purchase.item, grantedPermits, ticketChannel, modeLabel);
-    }
-
-    pendingPurchases.set(channelId, {
+    fulfillmentLocks.add(channelId);
+    const processingPurchase = {
         ...purchase,
-        completedAt: Date.now()
-    });
+        status: 'processing',
+        processingAt: Date.now(),
+        transferMessageId: transferMessageId || purchase.transferMessageId || null
+    };
+    pendingPurchases.set(channelId, processingPurchase);
     savePurchases(pendingPurchases);
 
-    schedulePostPurchaseClose(channelId, purchase.buyerId, CONFIG.POST_PURCHASE_CLOSE_MS);
+    try {
+        await lockUserFromTransferChannel(guild, purchase.buyerId);
+
+        const ticketChannel = await guild.channels.fetch(channelId).catch(() => null);
+        const member = await guild.members.fetch(purchase.buyerId).catch(() => null);
+        const rolesToAdd = Array.from(new Set([
+            purchase.item.roleId,
+            ...(purchase.selectedPermits || [])
+        ]));
+
+        const failedRoles = [];
+        const grantedRoleIds = [];
+
+        if (member) {
+            for (const roleId of rolesToAdd) {
+                try {
+                    await member.roles.add(roleId);
+                    grantedRoleIds.push(roleId);
+                } catch (err) {
+                    console.error(`Failed to add role ${roleId}:`, err);
+                    failedRoles.push(roleId);
+                }
+            }
+        } else {
+            failedRoles.push(...rolesToAdd);
+        }
+
+        const grantedPermits = (purchase.selectedPermits || [])
+            .filter((roleId) => grantedRoleIds.includes(roleId));
+
+        const completedAt = Date.now();
+        const completedPurchase = {
+            ...processingPurchase,
+            status: failedRoles.length ? 'completed_with_role_errors' : 'completed',
+            completedAt,
+            transferredAmountText,
+            grantedRoleIds,
+            failedRoles,
+            modeLabel
+        };
+
+        pendingPurchases.set(channelId, completedPurchase);
+        savePurchases(pendingPurchases);
+
+        if (ticketChannel) {
+            await ticketChannel.send({
+                content: `<@${purchase.buyerId}>`,
+                embeds: [buildThankYouEmbed(purchase.buyerId, purchase.item, grantedPermits, transferredAmountText, failedRoles)]
+            }).catch(() => {});
+        }
+
+        await sendPurchaseLog(
+            guild,
+            purchase.buyerId,
+            purchase.item,
+            grantedRoleIds,
+            ticketChannel,
+            modeLabel,
+            {
+                orderId: purchase.orderId,
+                transferredAmountText,
+                failedRoles,
+                transferMessageId
+            }
+        );
+
+        appendPurchaseHistory({
+            orderId: purchase.orderId || createOrderId(),
+            buyerId: purchase.buyerId,
+            guildId: guild.id,
+            channelId,
+            itemValue: purchase.item.value,
+            itemLabel: purchase.item.label,
+            netAmount: purchase.item.amount,
+            transferredAmountText,
+            selectedPermits: purchase.selectedPermits || [],
+            grantedRoleIds,
+            failedRoles,
+            modeLabel,
+            transferMessageId,
+            completedAt,
+            status: completedPurchase.status
+        });
+
+        schedulePostPurchaseClose(channelId, purchase.buyerId, CONFIG.POST_PURCHASE_CLOSE_MS);
+        return true;
+    } catch (err) {
+        console.error('Purchase fulfillment error:', err);
+        const current = pendingPurchases.get(channelId) || processingPurchase;
+        const reviewAt = Date.now();
+        const rolesToRetry = current.failedRoles?.length
+            ? current.failedRoles
+            : [current.item.roleId, ...(current.selectedPermits || [])];
+        const reviewPurchase = {
+            ...current,
+            status: 'paid_needs_review',
+            paidAt: current.paidAt || reviewAt,
+            completedAt: current.completedAt || reviewAt,
+            failedRoles: rolesToRetry,
+            lastError: String(err?.message || err)
+        };
+        pendingPurchases.set(channelId, reviewPurchase);
+        savePurchases(pendingPurchases);
+
+        const existingHistory = purchaseHistory.find((record) => record.orderId === reviewPurchase.orderId);
+        if (existingHistory) {
+            existingHistory.failedRoles = rolesToRetry;
+            existingHistory.status = 'paid_needs_review';
+            savePurchaseHistory();
+        } else {
+            appendPurchaseHistory({
+                orderId: reviewPurchase.orderId || createOrderId(),
+                buyerId: reviewPurchase.buyerId,
+                guildId: guild.id,
+                channelId,
+                itemValue: reviewPurchase.item.value,
+                itemLabel: reviewPurchase.item.label,
+                netAmount: reviewPurchase.item.amount,
+                transferredAmountText,
+                selectedPermits: reviewPurchase.selectedPermits || [],
+                grantedRoleIds: reviewPurchase.grantedRoleIds || [],
+                failedRoles: rolesToRetry,
+                modeLabel,
+                transferMessageId,
+                completedAt: reviewAt,
+                status: 'paid_needs_review'
+            });
+        }
+
+        schedulePostPurchaseClose(channelId, current.buyerId, CONFIG.POST_PURCHASE_CLOSE_MS);
+        return false;
+    } finally {
+        fulfillmentLocks.delete(channelId);
+    }
+}
+
+function isProBotMessage(message) {
+    return message?.author?.id === CONFIG.PROBOT_ID ||
+        message?.applicationId === CONFIG.PROBOT_ID;
+}
+
+function looksLikeProBotTransferResult(message) {
+    const text = getMessageSearchText(message);
+    return /Sent\s+[\d,]+\s+Credits/i.test(text) &&
+        /received\s+[\d,]+\s+after\s+the\s+5%\s+tax/i.test(text);
 }
 
 async function handleProBotMessage(rawMessage) {
@@ -587,74 +909,118 @@ async function handleProBotMessage(rawMessage) {
     const message = rawMessage.partial ? await rawMessage.fetch().catch(() => null) : rawMessage;
     if (!message || !message.guild) return;
     if (message.channel?.id !== CONFIG.TRANSFER_CHANNEL_ID) return;
-    if (message.author?.id !== CONFIG.PROBOT_ID) return;
+    if (!isProBotMessage(message)) return;
 
     const transferData = extractProBotTransferData(message);
-    if (!transferData) return;
+    if (!transferData) {
+        console.log(`[TRANSFER] ProBot message ${message.id} did not contain a recognized successful transfer.`);
+        return;
+    }
 
-    const { sentAmount, receivedAmount } = transferData;
-    const msgKey = `${message.id}_${sentAmount || ''}_${receivedAmount || ''}`;
-    if (processedTransferMessages.has(msgKey)) return;
+    if (processedTransferMessages.has(message.id)) return;
 
-    const now = Date.now();
-    const entries = Array.from(pendingPurchases.entries())
-        .filter(([, p]) => !p.completedAt)
-        .sort((a, b) => {
-            const tA = recentPayersInTransferChannel.get(a[1].buyerId) || 0;
-            const tB = recentPayersInTransferChannel.get(b[1].buyerId) || 0;
-            const activeA = now - tA < 180000 ? tA : 0;
-            const activeB = now - tB < 180000 ? tB : 0;
-            return activeB - activeA;
-        });
+    const match = findMatchingTransferIntent(transferData, message);
+    if (!match.candidates?.length) {
+        console.warn(`[TRANSFER] ProBot message ${message.id} was not matched: ${match.error || 'unknown reason'}.`);
+        return;
+    }
 
-    if (entries.length === 0) return;
+    const eligibleMatches = [];
+    for (const intent of match.candidates) {
+        const purchaseEntry = Array.from(pendingPurchases.entries()).find(([, purchase]) =>
+            purchase.buyerId === intent.userId &&
+            !purchase.completedAt &&
+            purchase.status !== 'paid_needs_review'
+        );
+        if (!purchaseEntry) continue;
 
-    for (const [channelId, purchase] of entries) {
-        const netAmount = purchase.item.amount;
-        const taxedAmount = getAmountWithTax(netAmount);
+        const [candidateChannelId, candidatePurchase] = purchaseEntry;
+        if (candidatePurchase.createdAt && intent.timestamp < candidatePurchase.createdAt - 5000) continue;
 
-        const isMatch =
-            (sentAmount !== null && (sentAmount === netAmount || sentAmount === taxedAmount)) ||
-            (receivedAmount !== null && (receivedAmount === netAmount || receivedAmount === taxedAmount));
+        const expectedNet = candidatePurchase.item.amount;
+        const expectedTaxed = getAmountWithTax(expectedNet);
+        const sentMatches = transferData.sentAmount !== null &&
+            (transferData.sentAmount === expectedTaxed || transferData.sentAmount === expectedNet);
+        const receivedMatches = transferData.receivedAmount !== null &&
+            transferData.receivedAmount === expectedNet;
+        const amountMatches = transferData.receivedAmount !== null
+            ? receivedMatches && (transferData.sentAmount === null || sentMatches)
+            : sentMatches;
 
-        if (isMatch) {
-            processedTransferMessages.add(msgKey);
-            recentPayersInTransferChannel.delete(purchase.buyerId);
-            const displayAmount = (receivedAmount || sentAmount).toLocaleString();
-            await fulfillPurchase(
-                message.guild,
-                channelId,
-                purchase,
-                `${displayAmount} Credits`,
-                'تلقائي'
-            );
-            break;
+        if (amountMatches) {
+            eligibleMatches.push({
+                intent,
+                channelId: candidateChannelId,
+                purchase: candidatePurchase
+            });
         }
     }
+
+    if (eligibleMatches.length === 0) {
+        console.warn(`[TRANSFER] No active order matched the payment from recent transfer commands. Message=${message.id}`);
+        return;
+    }
+
+    eligibleMatches.sort((a, b) =>
+        Math.abs((message.createdTimestamp || Date.now()) - a.intent.timestamp) -
+        Math.abs((message.createdTimestamp || Date.now()) - b.intent.timestamp)
+    );
+
+    if (
+        eligibleMatches.length > 1 &&
+        Math.abs(eligibleMatches[0].intent.timestamp - eligibleMatches[1].intent.timestamp) < 5000
+    ) {
+        console.warn(`[TRANSFER] Ambiguous payment sender for ProBot message ${message.id}; automatic delivery was stopped.`);
+        return;
+    }
+
+    const { intent, channelId, purchase } = eligibleMatches[0];
+    const buyerId = intent.userId;
+
+    processedTransferMessages.add(message.id);
+    saveProcessedTransfers();
+    recentTransferCommands.delete(buyerId);
+
+    const actualReceived = transferData.receivedAmount ?? transferData.sentAmount;
+    const displayAmount = `${actualReceived.toLocaleString()} Credits`;
+
+    await fulfillPurchase(
+        message.guild,
+        channelId,
+        purchase,
+        displayAmount,
+        'تلقائي',
+        message.id
+    );
 }
 
 async function pollTransferChannelForPendingOrders() {
     if (isScanningTransfers) return;
-    const activeEntries = Array.from(pendingPurchases.entries()).filter(([, p]) => !p.completedAt);
+    const activeEntries = Array.from(pendingPurchases.entries()).filter(([, purchase]) =>
+        !purchase.completedAt && purchase.status !== 'paid_needs_review'
+    );
     if (activeEntries.length === 0) return;
 
     isScanningTransfers = true;
     try {
         const transferCh = await client.channels.fetch(CONFIG.TRANSFER_CHANNEL_ID).catch(() => null);
-        if (!transferCh || !transferCh.isTextBased()) return;
+        if (!transferCh || !transferCh.isTextBased() || !transferCh.messages) return;
 
-        const messages = await transferCh.messages.fetch({ limit: 15 }).catch(() => null);
+        const messages = await transferCh.messages.fetch({ limit: 50 }).catch(() => null);
         if (!messages) return;
 
         const ordered = Array.from(messages.values()).reverse();
         for (const msg of ordered) {
-            if (!msg.author.bot && msg.content?.trim().toLowerCase().startsWith('!cr')) {
-                recentPayersInTransferChannel.set(msg.author.id, msg.createdTimestamp);
+            if (!msg.author.bot) {
+                rememberTransferCommand(msg);
             }
-            if (msg.author.id === CONFIG.PROBOT_ID) {
+            if (isProBotMessage(msg)) {
                 await handleProBotMessage(msg);
             }
         }
+        cleanExpiredTransferCommands();
+    } catch (err) {
+        console.error('Transfer channel scan failed:', err);
     } finally {
         isScanningTransfers = false;
     }
@@ -712,6 +1078,19 @@ client.on('channelCreate', async (channel) => {
 
 client.once('ready', async () => {
     console.log(`Logged in as ${client.user.tag} (PID: ${process.pid})`);
+    console.log(`[STORE] Loaded ${pendingPurchases.size} active purchase records and ${purchaseHistory.length} history records.`);
+    if (CONFIG.ADMIN_ROLE_IDS.length === 0) {
+        console.warn('[STORE] No ADMIN_ROLE_IDS configured; management commands require Administrator or Manage Server permissions.');
+    }
+
+    const transferChannel = await client.channels.fetch(CONFIG.TRANSFER_CHANNEL_ID).catch(() => null);
+    if (!transferChannel) {
+        console.error(`[STORE] Transfer channel ${CONFIG.TRANSFER_CHANNEL_ID} is unavailable. Check the ID and bot permissions.`);
+    }
+    const logChannel = await client.channels.fetch(CONFIG.PURCHASE_LOG_CHANNEL_ID).catch(() => null);
+    if (!logChannel) {
+        console.warn(`[STORE] Purchase log channel ${CONFIG.PURCHASE_LOG_CHANNEL_ID} is unavailable.`);
+    }
 
     for (const [channelId, purchase] of pendingPurchases.entries()) {
         startInactivityTimer(channelId, purchase.buyerId);
@@ -732,9 +1111,7 @@ client.on('messageCreate', async (message) => {
     if (!message.guild) return;
 
     if (!message.author.bot && message.channel.id === CONFIG.TRANSFER_CHANNEL_ID) {
-        if (message.content.trim().toLowerCase().startsWith('!cr')) {
-            recentPayersInTransferChannel.set(message.author.id, Date.now());
-        }
+        rememberTransferCommand(message);
     }
 
     if (
@@ -754,9 +1131,18 @@ client.on('messageCreate', async (message) => {
         }
     }
 
-    if (message.channel.id === CONFIG.TRANSFER_CHANNEL_ID && message.author.id === CONFIG.PROBOT_ID) {
+    if (message.channel.id === CONFIG.TRANSFER_CHANNEL_ID && isProBotMessage(message)) {
         await handleProBotMessage(message);
         return;
+    }
+
+    if (
+        message.channel.id === CONFIG.TRANSFER_CHANNEL_ID &&
+        message.author.bot &&
+        !isProBotMessage(message) &&
+        looksLikeProBotTransferResult(message)
+    ) {
+        console.warn(`[TRANSFER] Transfer-like message from unconfigured bot/app ID: author=${message.author.id}, application=${message.applicationId || 'none'}. Update PROBOT_ID if this is ProBot.`);
     }
 
     if (message.author.bot) return;
@@ -764,7 +1150,13 @@ client.on('messageCreate', async (message) => {
     const args = message.content.slice(CONFIG.PREFIX.length).trim().split(/ +/);
     const command = args.shift().toLowerCase();
 
+    // جميع أوامر البوت النصية مخصصة لمالك البوت فقط.
+    if (message.author.id !== CONFIG.BOT_OWNER_ID) {
+        return message.reply({ content: 'هذا الأمر مخصص فقط لمالك البوت.' });
+    }
+
     if (command === 'شراء' || command === 'تحويل') {
+        if (!storeSettings.enabled && !isStoreAdmin(message.member)) return message.reply({ embeds: [new EmbedBuilder().setColor('#A87935').setTitle('المتجر متوقف مؤقتاً').setDescription('نعتذر، عمليات الشراء متوقفة حالياً. يرجى المحاولة لاحقاً.')] });
         const otherChannelId = hasActivePurchaseInOtherChannel(message.author.id, message.channel.id);
         if (otherChannelId) {
             return message.reply({
@@ -784,12 +1176,19 @@ client.on('messageCreate', async (message) => {
     if (command === 'طلب') {
         const purchase = pendingPurchases.get(message.channel.id);
         if (!purchase) {
-            return message.reply({ content: 'لا يوجد طلب معلق في هذه التذكرة.' });
+            return message.reply({ content: 'لا يوجد طلب في هذه التذكرة.' });
         }
 
-        const permitsInfo = purchase.selectedPermits && purchase.selectedPermits.length > 0
+        const permitsInfo = purchase.selectedPermits?.length
             ? getPermitLabelsByIds(purchase.selectedPermits).join('، ')
             : 'لا يوجد';
+        const stateLabel = purchase.completedAt
+            ? (purchase.failedRoles?.length ? 'مكتمل مع تعذر إضافة بعض الرتب' : 'مكتمل')
+            : purchase.status === 'paid_needs_review'
+                ? 'مدفوع ويحتاج مراجعة الإدارة'
+                : purchase.status === 'processing'
+                    ? 'جارٍ تنفيذ التسليم'
+                    : 'بانتظار التحويل';
 
         await message.reply({
             embeds: [
@@ -797,11 +1196,14 @@ client.on('messageCreate', async (message) => {
                     .setColor(CONFIG.THEME.SECONDARY)
                     .setTitle('حالة الطلب')
                     .addFields(
+                        { name: 'رقم الطلب', value: `\`${purchase.orderId || 'قديم'}\``, inline: true },
+                        { name: 'الحالة', value: stateLabel, inline: true },
                         { name: 'المشتري', value: `<@${purchase.buyerId}>`, inline: true },
                         { name: 'المنتج', value: purchase.item.label, inline: true },
-                        { name: 'المبلغ بالضريبة', value: `\`${getAmountWithTax(purchase.item.amount)}\``, inline: true },
+                        { name: 'المبلغ المطلوب بعد الضريبة', value: `\`${getAmountWithTax(purchase.item.amount).toLocaleString()}\``, inline: true },
+                        { name: 'المبلغ المستلم', value: `\`${purchase.transferredAmountText || 'لم يتم الاستلام'}\``, inline: true },
                         { name: 'روم التحويل', value: `<#${CONFIG.TRANSFER_CHANNEL_ID}>`, inline: true },
-                        { name: 'التصاريح', value: permitsInfo, inline: false }
+                        { name: 'التصاريح المختارة', value: permitsInfo, inline: false }
                     )
             ]
         });
@@ -816,6 +1218,13 @@ client.on('messageCreate', async (message) => {
         if (message.author.id !== purchase.buyerId) {
             return message.reply({ content: 'هذا الطلب يخص صاحب الشراء فقط.' });
         }
+        if (purchase.completedAt || purchase.status === 'paid_needs_review' || purchase.status === 'processing') {
+            return message.reply({ content: 'لا يمكن إلغاء طلب تم استلام دفعه أو بدأ تسليمه. تواصل مع الإدارة.' });
+        }
+        const recentTransfer = recentTransferCommands.get(purchase.buyerId);
+        if (recentTransfer && (!purchase.createdAt || recentTransfer.timestamp >= purchase.createdAt - 5000)) {
+            return message.reply({ content: 'تم رصد أمر تحويل حديث لك. انتظر نتيجة برو بوت قبل إلغاء الطلب حتى لا تضيع عملية دفعك.' });
+        }
 
         clearTicketTimer(message.channel.id);
         pendingPurchases.delete(message.channel.id);
@@ -826,43 +1235,217 @@ client.on('messageCreate', async (message) => {
     }
 
     if (command === 'فحص') {
+        if (!isStoreAdmin(message.member)) {
+            return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
+        }
+
         await pollTransferChannelForPendingOrders();
 
-        if (pendingPurchases.size === 0) {
-            return message.reply({ content: 'لا توجد طلبات معلقة حالياً.' });
+        const active = Array.from(pendingPurchases.entries());
+        if (active.length === 0) {
+            return message.reply({ content: 'لا توجد طلبات مسجلة حالياً.' });
         }
 
-        const lines = [];
-        for (const [chId, p] of pendingPurchases.entries()) {
-            const stateLabel = p.completedAt ? 'مكتمل (بانتظار إغلاق 10 دقائق)' : 'بانتظار التحويل';
-            lines.push(`• <#${chId}> (\`${chId}\`) — <@${p.buyerId}> — **${p.item.label}** — *${stateLabel}*`);
-        }
+        const lines = active.slice(0, 20).map(([channelId, purchase]) => {
+            const stateLabel = purchase.completedAt
+                ? (purchase.failedRoles?.length ? 'مكتمل مع أخطاء رتب' : 'مكتمل')
+                : purchase.status === 'paid_needs_review'
+                    ? 'مدفوع ويحتاج مراجعة'
+                    : 'بانتظار التحويل';
+            return `• <#${channelId}> — <@${purchase.buyerId}> — **${purchase.item.label}** — ${stateLabel} — \`${purchase.orderId || 'قديم'}\``;
+        });
 
         await message.reply({
             embeds: [
                 new EmbedBuilder()
                     .setColor(CONFIG.THEME.SECONDARY)
-                    .setTitle(`الطلبات النشطة (${pendingPurchases.size})`)
+                    .setTitle(`الطلبات المسجلة (${active.length})`)
                     .setDescription(lines.join('\n'))
+                    .setFooter({ text: active.length > 20 ? 'تم عرض أول 20 طلباً فقط' : 'سجل الطلبات الحالي' })
             ]
         });
     }
 
     if (command === 'تسليم') {
+        if (!isStoreAdmin(message.member)) {
+            return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
+        }
+
         const targetChannelId = args[0] || message.channel.id;
         const purchase = pendingPurchases.get(targetChannelId);
         if (!purchase) {
-            return message.reply({ content: `لا يوجد طلب معلق للتذكرة \`${targetChannelId}\`.` });
+            return message.reply({ content: `لا يوجد طلب مسجل للتذكرة \`${targetChannelId}\`.` });
+        }
+        if (purchase.completedAt) {
+            return message.reply({ content: 'هذا الطلب مسجل كمكتمل بالفعل. استخدم أمر إعادة التسليم لمعالجة الرتب التي تعذر إضافتها.' });
         }
 
-        await fulfillPurchase(
+        const delivered = await fulfillPurchase(
             message.guild,
             targetChannelId,
             purchase,
-            `${getAmountWithTax(purchase.item.amount)}`,
+            `${getAmountWithTax(purchase.item.amount).toLocaleString()} Credits`,
             `يدوي عبر ${message.author.tag}`
         );
+        if (delivered) {
+            await message.reply({ content: `تم تنفيذ التسليم اليدوي للطلب \`${purchase.orderId || targetChannelId}\`.` });
+        } else {
+            await message.reply({ content: 'تعذر إكمال التسليم. راجع سجل تشغيل البوت.' });
+        }
     }
+
+    if (command === 'إعادة_تسليم' || command === 'اعادة_تسليم') {
+        if (!isStoreAdmin(message.member)) {
+            return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
+        }
+
+        const targetChannelId = args[0] || message.channel.id;
+        const purchase = pendingPurchases.get(targetChannelId);
+        if (!purchase || !purchase.completedAt || !Array.isArray(purchase.failedRoles) || purchase.failedRoles.length === 0) {
+            return message.reply({ content: 'لا توجد رتب فاشلة تحتاج إلى إعادة تسليم لهذا الطلب.' });
+        }
+
+        const member = await message.guild.members.fetch(purchase.buyerId).catch(() => null);
+        if (!member) {
+            return message.reply({ content: 'تعذر العثور على المشتري داخل السيرفر.' });
+        }
+
+        const stillFailed = [];
+        const newlyGranted = [];
+        for (const roleId of purchase.failedRoles) {
+            try {
+                await member.roles.add(roleId);
+                newlyGranted.push(roleId);
+            } catch (err) {
+                console.error(`Retry role delivery failed for ${roleId}:`, err);
+                stillFailed.push(roleId);
+            }
+        }
+
+        purchase.failedRoles = stillFailed;
+        purchase.grantedRoleIds = Array.from(new Set([...(purchase.grantedRoleIds || []), ...newlyGranted]));
+        purchase.status = stillFailed.length ? 'completed_with_role_errors' : 'completed';
+        pendingPurchases.set(targetChannelId, purchase);
+        savePurchases(pendingPurchases);
+
+        const historyRecord = purchaseHistory.find((record) => record.orderId === purchase.orderId);
+        if (historyRecord) {
+            historyRecord.failedRoles = stillFailed;
+            historyRecord.grantedRoleIds = purchase.grantedRoleIds;
+            historyRecord.status = purchase.status;
+            savePurchaseHistory();
+        }
+
+        await message.reply({
+            content: `تمت إعادة محاولة إضافة ${newlyGranted.length} رتبة. ${stillFailed.length ? `ما زال يتعذر إضافة: ${stillFailed.map((id) => `<@&${id}>`).join('، ')}` : 'اكتملت جميع الرتب بنجاح.'}`
+        });
+    }
+
+    if (command === 'مشترياتي') {
+        const records = purchaseHistory
+            .filter((record) => record.buyerId === message.author.id)
+            .slice(-10)
+            .reverse();
+
+        if (records.length === 0) {
+            return message.reply({ content: 'لا توجد عمليات شراء مكتملة مسجلة لك حتى الآن.' });
+        }
+
+        const lines = records.map((record) => {
+            const date = new Date(record.completedAt).toLocaleDateString('ar-SA');
+            return `• **${record.itemLabel}** — \`${record.transferredAmountText}\` — ${date} — \`${record.orderId}\``;
+        });
+
+        return message.reply({
+            embeds: [
+                new EmbedBuilder()
+                    .setColor(CONFIG.THEME.SECONDARY)
+                    .setTitle('آخر مشترياتك')
+                    .setDescription(lines.join('\n'))
+            ]
+        });
+    }
+
+    if (command === 'احصائيات' || command === 'إحصائيات') {
+        if (!isStoreAdmin(message.member)) {
+            return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
+        }
+
+        const guildRecords = purchaseHistory.filter((record) => record.guildId === message.guild.id);
+        const totalRevenue = guildRecords.reduce((sum, record) => sum + (Number(record.netAmount) || 0), 0);
+        const uniqueBuyers = new Set(guildRecords.map((record) => record.buyerId)).size;
+        const failedDeliveries = guildRecords.filter((record) => record.failedRoles?.length).length;
+        const recent = guildRecords.filter((record) => Date.now() - record.completedAt <= 30 * 24 * 60 * 60 * 1000);
+
+        return message.reply({
+            embeds: [
+                new EmbedBuilder()
+                    .setColor(CONFIG.THEME.SECONDARY)
+                    .setTitle('إحصائيات المتجر')
+                    .addFields(
+                        { name: 'إجمالي عمليات الشراء', value: `\`${guildRecords.length}\``, inline: true },
+                        { name: 'عمليات آخر 30 يوم', value: `\`${recent.length}\``, inline: true },
+                        { name: 'عدد المشترين', value: `\`${uniqueBuyers}\``, inline: true },
+                        { name: 'إجمالي المبيعات الصافي', value: `\`${totalRevenue.toLocaleString()}\` Credits`, inline: true },
+                        { name: 'عمليات تحتاج مراجعة رتب', value: `\`${failedDeliveries}\``, inline: true }
+                    )
+                    .setFooter({ text: 'الإحصائيات مبنية على سجل المشتريات المحفوظ محلياً' })
+            ]
+        });
+    }
+
+    if (['مساعدة', 'اوامر', 'أوامر'].includes(command)) {
+        const help = new EmbedBuilder()
+            .setColor('#B8A27A')
+            .setAuthor({ name: `${message.guild.name} • STORE SYSTEM`, iconURL: message.guild.iconURL({ dynamic: true }) || undefined })
+            .setTitle('دليل أوامر متجر النظيم')
+            .setDescription('نظام إدارة وشراء موحّد. استخدم الأمر كما هو موضح، والأوامر الإدارية لا تعمل إلا مع الصلاحية المعتمدة.')
+            .addFields(
+                { name: '🛒 أوامر الأعضاء', value: '`-شراء` — فتح واجهة المتجر واختيار المنتج.\n`-طلب` — عرض تفاصيل الطلب الحالي وحالة الدفع.\n`-إلغاء` — إلغاء طلب غير مدفوع.\n`-مشترياتي` — عرض آخر 10 مشتريات مسجلة.\n`-اوامر` — عرض هذا الدليل.', inline: false },
+                { name: '🧾 متابعة الطلبات • الإدارة', value: '`-فحص` — مراجعة الطلبات المفتوحة وحالاتها.\n`-تسليم [ID التذكرة]` — تنفيذ تسليم يدوي بعد التحقق.\n`-إعادة_تسليم [ID التذكرة]` — إعادة محاولة منح الرتب التي فشل تسليمها.\n`-احصائيات` — ملخص المبيعات والمشترين والعمليات.', inline: false },
+                { name: '⚙️ إدارة المتجر • الإدارة', value: '`-المنتجات` — عرض المنتجات والأسعار الحالية ومعرّفاتها.\n`-تعديل_سعر [معرّف المنتج] [السعر الصافي]` — تحديث سعر منتج وحفظه.\n`-حالة_المتجر` — معرفة حالة استقبال الطلبات.\n`-حالة_المتجر تشغيل` — فتح استقبال الطلبات.\n`-حالة_المتجر إيقاف` — إيقاف الشراء مؤقتاً مع إبقاء الطلبات القائمة.', inline: false },
+                { name: '📌 أمثلة الاستخدام', value: '```text\n-تعديل_سعر rank_malik 130000000\n-تعديل_سعر perm_wraps 15000000\n-حالة_المتجر إيقاف\n-حالة_المتجر تشغيل\n-تسليم 123456789012345678\n```', inline: false },
+                { name: 'ملاحظات مهمة', value: 'السعر في أمر التعديل هو المبلغ الصافي قبل ضريبة برو بوت. يحسب النظام مبلغ التحويل المطلوب تلقائياً. لا تغيّر معرّفات المنتجات أو الرتب من ملفات البيانات يدوياً.', inline: false }
+            )
+            .setFooter({ text: 'AL-NADHIM • OFFICIAL STORE SYSTEM' })
+            .setTimestamp();
+        return message.reply({ embeds: [help] });
+    }
+
+    if (command === 'المنتجات') {
+        if (!isStoreAdmin(message.member)) return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
+        const fields = [
+            { name: 'الرتب', value: ITEMS.ranks.map((x) => `**${x.label}**\nالمعرّف: \`${x.value}\` • الصافي: \`${x.amount.toLocaleString()}\` • مع الضريبة: \`${getAmountWithTax(x.amount).toLocaleString()}\``).join('\n\n') || 'لا توجد منتجات.' },
+            { name: 'التصاريح', value: ITEMS.permits.map((x) => `**${x.label}**\nالمعرّف: \`${x.value}\` • الصافي: \`${x.amount.toLocaleString()}\` • مع الضريبة: \`${getAmountWithTax(x.amount).toLocaleString()}\``).join('\n\n') || 'لا توجد منتجات.' }
+        ];
+        return message.reply({ embeds: [new EmbedBuilder().setColor('#B8A27A').setTitle('كتالوج المتجر').setDescription(`حالة المتجر: **${storeSettings.enabled ? 'يستقبل الطلبات' : 'متوقف مؤقتاً'}**`).addFields(fields).setFooter({ text: 'تُستخدم الأسعار الصافية ويُحسب مبلغ الضريبة تلقائياً.' })] });
+    }
+
+    if (command === 'تعديل_سعر') {
+        if (!isStoreAdmin(message.member)) return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
+        const [productKey, rawAmount] = args;
+        const amount = Number(String(rawAmount || '').replace(/,/g, ''));
+        const item = ALL_ITEMS.find((x) => x.value === productKey);
+        if (!item || !Number.isSafeInteger(amount) || amount < 1 || amount > 2_000_000_000) {
+            return message.reply({ content: 'الاستخدام الصحيح: `-تعديل_سعر [معرّف المنتج] [السعر الصافي]`\nمثال: `-تعديل_سعر rank_malik 130000000`\nاستخدم `-المنتجات` لمعرفة معرّفات المنتجات.' });
+        }
+        item.amount = amount;
+        item.priceText = amount >= 1_000_000 ? `${(amount / 1_000_000).toLocaleString('en-US')}m` : amount.toLocaleString('en-US');
+        const catalog = Object.fromEntries(ALL_ITEMS.map((x) => [x.value, { amount: x.amount, priceText: x.priceText }]));
+        if (!writeJsonFile(CATALOG_FILE, catalog)) return message.reply({ content: 'تعذر حفظ السعر. لم يتم تأكيد التعديل.' });
+        return message.reply({ embeds: [new EmbedBuilder().setColor('#3A9D75').setTitle('تم تحديث سعر المنتج').setDescription(`المنتج: **${item.label}**\nالسعر الصافي: \`${amount.toLocaleString()}\`\nالمبلغ المطلوب مع ضريبة 5%: \`${getAmountWithTax(amount).toLocaleString()}\``).setFooter({ text: `Product: ${item.value}` }).setTimestamp()] });
+    }
+
+    if (command === 'حالة_المتجر') {
+        if (!isStoreAdmin(message.member)) return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
+        const mode = (args[0] || '').toLowerCase();
+        if (['تشغيل', 'فتح', 'on'].includes(mode)) storeSettings.enabled = true;
+        else if (['إيقاف', 'ايقاف', 'اغلاق', 'إغلاق', 'off'].includes(mode)) storeSettings.enabled = false;
+        else return message.reply({ embeds: [new EmbedBuilder().setColor('#B8A27A').setTitle('حالة المتجر').setDescription(`الحالة الحالية: **${storeSettings.enabled ? 'يستقبل الطلبات' : 'متوقف مؤقتاً'}**\n\nللتغيير استخدم ` + '`-حالة_المتجر تشغيل`' + ' أو ' + '`-حالة_المتجر إيقاف`' + '.')] });
+        if (!writeJsonFile(SETTINGS_FILE, storeSettings)) return message.reply({ content: 'تعذر حفظ حالة المتجر.' });
+        return message.reply({ embeds: [new EmbedBuilder().setColor(storeSettings.enabled ? '#3A9D75' : '#A87935').setTitle(storeSettings.enabled ? 'تم فتح المتجر' : 'تم إيقاف المتجر مؤقتاً').setDescription(storeSettings.enabled ? 'يمكن للأعضاء بدء طلبات شراء جديدة.' : 'تم إيقاف الطلبات الجديدة، ولن تتأثر الطلبات القائمة.').setTimestamp()] });
+    }
+
 });
 
 client.on('interactionCreate', async (interaction) => {
@@ -1014,19 +1597,36 @@ client.on('interactionCreate', async (interaction) => {
                 const confirmKey = getConfirmKey(interaction.channel.id, interaction.user.id);
                 const staged = pendingConfirmations.get(confirmKey);
                 const itemValue = parts.slice(1, -1).join('_');
-                const fallbackItem = ALL_ITEMS.find((i) => i.value === itemValue);
+                const fallbackItem = ALL_ITEMS.find((item) => item.value === itemValue);
 
                 const item = staged?.item || fallbackItem;
                 const selectedPermits = staged?.selectedPermits || (fallbackItem?.autoPermits || []);
-                if (!item) return;
+                if (!item) {
+                    return interaction.reply({ content: 'تعذر العثور على المنتج المحدد. أعد فتح قائمة الشراء.', ephemeral: true });
+                }
+
+                const existingInChannel = pendingPurchases.get(interaction.channel.id);
+                if (existingInChannel) {
+                    return interaction.reply({ content: 'يوجد طلب مسجل في هذه التذكرة. استخدم `-طلب` لمراجعة حالته، وافتح تذكرة جديدة لأي عملية شراء أخرى.', ephemeral: true });
+                }
+
+                const otherChannelId = hasActivePurchaseInOtherChannel(interaction.user.id, interaction.channel.id);
+                if (otherChannelId) {
+                    return interaction.reply({ content: `لديك طلب شراء قائم بالفعل في <#${otherChannelId}>.`, ephemeral: true });
+                }
+
+                if (item.chooseCount > 0 && selectedPermits.length !== item.chooseCount) {
+                    return interaction.reply({ content: `يجب اختيار ${item.chooseCount} تصاريح بالضبط قبل تأكيد الطلب.`, ephemeral: true });
+                }
 
                 pendingConfirmations.delete(confirmKey);
+                const orderId = createOrderId();
 
                 await allowUserToWriteInTransferChannel(interaction.guild, interaction.user.id);
 
                 await interaction.update({
                     content: null,
-                    embeds: [buildInvoiceEmbed(item, selectedPermits)],
+                    embeds: [buildInvoiceEmbed(item, selectedPermits, orderId)],
                     components: []
                 });
 
@@ -1034,14 +1634,18 @@ client.on('interactionCreate', async (interaction) => {
                 startInactivityTimer(interaction.channel.id, interaction.user.id);
 
                 pendingPurchases.set(interaction.channel.id, {
+                    orderId,
                     buyerId: interaction.user.id,
                     item,
                     selectedPermits,
+                    status: 'pending_payment',
                     createdAt: Date.now()
                 });
                 savePurchases(pendingPurchases);
 
-                await interaction.channel.send(formatTransferCommand(item.amount)).catch(console.error);
+                await interaction.channel.send({
+                    content: `رقم الطلب: \`${orderId}\`\n${formatTransferCommand(item.amount)}`
+                }).catch(console.error);
             }
         }
 
@@ -1083,7 +1687,16 @@ client.on('interactionCreate', async (interaction) => {
         }
     } catch (err) {
         console.error('Interaction handling error:', err);
+        if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
+            await interaction.reply({
+                content: 'حدث خطأ أثناء تنفيذ العملية. حاول مرة أخرى أو تواصل مع الإدارة.',
+                ephemeral: true
+            }).catch(() => {});
+        }
     }
 });
+
+client.on('error', (err) => console.error('Discord client error:', err));
+process.on('unhandledRejection', (err) => console.error('Unhandled promise rejection:', err));
 
 client.login(CONFIG.TOKEN);
