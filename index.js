@@ -10,6 +10,9 @@ const {
     ButtonBuilder,
     ButtonStyle,
     StringSelectMenuBuilder,
+    ModalBuilder,
+    TextInputBuilder,
+    TextInputStyle,
     PermissionFlagsBits
 } = require('discord.js');
 
@@ -237,7 +240,6 @@ const purchaseRatings = readJsonFile(RATINGS_FILE, []);
 const pendingConfirmations = new Map();
 const ticketOwners = new Map();
 const ticketTimers = new Map();
-const pendingWelcomeChannels = new Map();
 const draftPermitSelections = new Map();
 const processedTransferMessages = new Set(loadProcessedTransfers());
 const recentTransferCommands = new Map();
@@ -483,6 +485,7 @@ function schedulePostPurchaseClose(channelId, buyerId, delayMs = CONFIG.POST_PUR
     const safeDelay = Math.max(0, delayMs);
     const closeTimer = setTimeout(async () => {
         ticketTimers.delete(channelId);
+        const completedOrderId = pendingPurchaseOrderIds.get(channelId) || pendingPurchases.get(channelId)?.orderId || 'غير متوفر';
 
         pendingPurchases.delete(channelId);
         pendingPurchaseOrderIds.delete(channelId);
@@ -497,7 +500,7 @@ function schedulePostPurchaseClose(channelId, buyerId, delayMs = CONFIG.POST_PUR
         if (buyerId) {
             const user = await client.users.fetch(buyerId).catch(() => null);
             if (user) {
-                await user.send(buildPurchaseRatingMessage(pendingPurchaseOrderIds.get(channelId) || 'غير متوفر')).catch(() => {});
+                await user.send(buildPurchaseRatingMessage(completedOrderId)).catch(() => {});
             }
         }
 
@@ -582,32 +585,25 @@ function getPermitLabelsByIds(roleIds = []) {
 }
 
 function buildMainStoreEmbed(guild, mentionUserId = null) {
-    const ranksText = ITEMS.ranks
-        .map((r) => `• **${r.label}** — \`${r.priceText}\` (بالضريبة: \`${getAmountWithTax(r.amount).toLocaleString()}\`) — ${r.perkSummary}`)
-        .join('\n');
-
-    const permitsText = ITEMS.permits
-        .map((p) => `• **${p.label}** — \`${p.priceText}\` (بالضريبة: \`${getAmountWithTax(p.amount).toLocaleString()}\`)`)
-        .join('\n');
+    const ranksText = ITEMS.ranks.map((item, index) => {
+        const bonus = item.perkSummary ? `\n   └ 🎁 ${item.perkSummary}` : '';
+        return `**${index + 1}. ${item.label}**  ·  **${item.priceText}**\n   بالضريبة: ${getAmountWithTax(item.amount).toLocaleString('en-US')}${bonus}`;
+    }).join('\n\n');
+    const permitsText = ITEMS.permits.map((item) =>
+        `• **${item.label}** — ${item.priceText}  ·  بالضريبة ${getAmountWithTax(item.amount).toLocaleString('en-US')}`
+    ).join('\n');
 
     return new EmbedBuilder()
         .setColor(CONFIG.THEME.PRIMARY)
-        .setAuthor({
-            name: guild?.name || 'المتجر',
-            iconURL: guild?.iconURL({ dynamic: true }) || undefined
-        })
-        .setTitle('نظام الشراء والتحويل')
-        .setDescription(mentionUserId ? `تفضل <@${mentionUserId}>، اختر القسم المطلوب:` : 'اختر القسم المطلوب للبدء:')
+        .setAuthor({ name: `${guild?.name || 'النظيم'} | المتجر`, iconURL: guild?.iconURL({ dynamic: true }) || undefined })
+        .setTitle('🛍️ متجر النظيم | قائمة المنتجات')
+        .setDescription('اختر القسم من الأزرار بالأسفل لاستعراض المنتجات وإكمال طلبك. جميع الأسعار موضحة قبل الضريبة وبعدها.')
         .addFields(
-            { name: 'الرتب الشرائية', value: ranksText, inline: false },
-            { name: 'التصاريح', value: permitsText, inline: false },
-            {
-                name: 'طريقة الدفع',
-                value: `اختر القسم، راجع الملخص، ثم أكّد ليُفتح لك الإرسال في <#${CONFIG.TRANSFER_CHANNEL_ID}>. مهلة التذكرة 30 دقيقة.`,
-                inline: false
-            }
+            { name: '👑 الرتب والبكجات', value: ranksText.slice(0, 1024) || 'لا توجد منتجات حالياً.', inline: false },
+            { name: '🎟️ التصاريح الإضافية', value: permitsText.slice(0, 1024) || 'لا توجد تصاريح حالياً.', inline: false },
+            { name: '💳 خطوات إتمام الطلب', value: `1. اختر المنتج المناسب.\n2. راجع السعر والهدايا والتصاريح.\n3. أكّد الطلب لتحصل على أمر التحويل في <#${CONFIG.TRANSFER_CHANNEL_ID}>.\n4. بعد وصول التحويل الصحيح، يبدأ التسليم تلقائياً.`, inline: false }
         )
-        .setFooter({ text: 'التسليم تلقائي بعد التحويل' });
+        .setFooter({ text: 'AL-NADHIM • OFFICIAL STORE' });
 }
 
 function buildCategoryButtons(userId) {
@@ -663,7 +659,7 @@ function buildPermitPickerView(rankItem, selectedSet, authorId) {
             .setStyle(ButtonStyle.Secondary)
     );
 
-    return { embeds: [embed], components: [toggleRow, actionRow] };
+    return { embeds: [embed], components: [toggleRow, actionRow, buildTicketCloseRow()] };
 }
 
 function buildOrderSummaryView(item, selectedPermits, authorId) {
@@ -694,7 +690,7 @@ function buildOrderSummaryView(item, selectedPermits, authorId) {
             .setStyle(ButtonStyle.Secondary)
     );
 
-    return { embeds: [embed], components: [row] };
+    return { embeds: [embed], components: [row, buildTicketCloseRow()] };
 }
 
 function buildInvoiceEmbed(item, selectedPermits, orderId = null) {
@@ -1052,55 +1048,87 @@ async function pollTransferChannelForPendingOrders() {
     }
 }
 
-async function sendTicketWelcome(channel, ownerId) {
-    if (pendingWelcomeChannels.has(channel.id)) {
-        clearTimeout(pendingWelcomeChannels.get(channel.id));
-        pendingWelcomeChannels.delete(channel.id);
+async function createServiceTicket(guild, user, kind, compensationDetails = null) {
+    const topicPrefix = kind === 'purchase' ? 'purchase-ticket' : 'compensation-ticket';
+    const existing = guild.channels.cache.find((channel) =>
+        channel.type === ChannelType.GuildText && channel.topic === `${topicPrefix}:${user.id}`
+    );
+    if (existing) return { channel: existing, alreadyOpen: true };
+
+    const category = await guild.channels.fetch(CONFIG.PURCHASE_TICKET_CATEGORY_ID).catch(() => null);
+    if (!category || category.type !== ChannelType.GuildCategory) {
+        throw new Error('تعذر العثور على كاتجوري التذاكر. تحقق من معرّف الكاتجوري وصلاحيات البوت.');
     }
 
-    if (!isPurchaseTicketChannel(channel)) {
-        return;
+    const safeName = (user.username || 'member').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 12) || 'member';
+    const channel = await guild.channels.create({
+        name: `${kind === 'purchase' ? 'تذكرة-الشراء' : 'تذكرة-التعويض'}-${safeName}`.slice(0, 90),
+        type: ChannelType.GuildText,
+        parent: category.id,
+        topic: `${topicPrefix}:${user.id}`,
+        permissionOverwrites: [
+            { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+            { id: user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles] },
+            { id: CONFIG.SALES_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles] },
+            { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ManageMessages] }
+        ]
+    });
+
+    if (kind === 'purchase') {
+        ticketOwners.set(channel.id, user.id);
+        const welcome = new EmbedBuilder()
+            .setColor(CONFIG.THEME.PRIMARY)
+            .setTitle('🛒 تذكرة شراء | متجر النظيم')
+            .setDescription('أهلاً بك! اختر القسم من القائمة بالأسفل، ثم حدد الرتبة أو التصريح المطلوب. سيقوم فريق المبيعات بمتابعة طلبك.')
+            .addFields(
+                { name: 'خطوات الشراء', value: '1. اختر الرتب أو التصاريح.\n2. حدد المنتج والهدايا المتاحة.\n3. راجع الفاتورة وأكد الطلب.\n4. أكمل التحويل حسب التعليمات.' },
+                { name: 'تنبيه', value: 'لا ترسل بيانات الدفع أو التحويل إلا وفق التعليمات الظاهرة داخل التذكرة.' }
+            )
+            .setFooter({ text: 'AL-NADHIM • PURCHASE CENTER' });
+        // Mention the sales role only. Do not ping the legacy, individually configured staff member or the ticket opener.
+        await channel.send({ content: `<@&${CONFIG.SALES_ROLE_ID}>`, allowedMentions: { roles: [CONFIG.SALES_ROLE_ID], users: [] }, embeds: [welcome] });
+        await channel.send({ embeds: [buildMainStoreEmbed(guild)], components: [buildCategoryButtons('any'), buildTicketCloseRow()] });
+        startInactivityTimer(channel.id, user.id);
+    } else {
+        const embed = new EmbedBuilder()
+            .setColor('#D69B45')
+            .setTitle('⚠️ طلب تعويض | منتدى النظيم')
+            .setDescription('تم استلام طلب التعويض. يرجى انتظار فريق المبيعات ومتابعة الطلب هنا.')
+            .addFields(
+                { name: 'صاحب الطلب', value: `<@${user.id}>`, inline: true },
+                { name: 'تفاصيل المشكلة', value: compensationDetails?.reason || 'غير محدد', inline: false },
+                { name: 'الدليل / رابط الإثبات', value: compensationDetails?.proof || 'لم يتم إرفاق رابط', inline: false }
+            )
+            .setFooter({ text: 'AL-NADHIM • COMPENSATION REQUEST' })
+            .setTimestamp();
+        await channel.send({ content: `<@&${CONFIG.SALES_ROLE_ID}>`, allowedMentions: { roles: [CONFIG.SALES_ROLE_ID], users: [] }, embeds: [embed], components: [buildTicketCloseRow()] });
     }
-
-    if (ownerId) {
-        ticketOwners.set(channel.id, ownerId);
-    }
-
-    const targetUserId = ownerId || 'any';
-
-    await channel.send({
-        content: ownerId ? `<@${ownerId}>` : null,
-        embeds: [buildMainStoreEmbed(channel.guild, ownerId)],
-        components: [buildCategoryButtons(targetUserId)]
-    }).catch(console.error);
-
-    startInactivityTimer(channel.id, ownerId);
+    return { channel, alreadyOpen: false };
 }
 
-client.on('channelCreate', async (channel) => {
-    if (!channel.guild) return;
-    if (!isPurchaseTicketChannel(channel)) return;
+function buildTicketCloseRow() {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('ticket_close').setLabel('إغلاق التذكرة').setEmoji('🔒').setStyle(ButtonStyle.Danger)
+    );
+}
 
-    const fallbackTimeout = setTimeout(async () => {
-        pendingWelcomeChannels.delete(channel.id);
-
-        let ownerId = ticketOwners.get(channel.id) || null;
-        if (!ownerId) {
-            const membersOnly = channel.permissionOverwrites.cache.filter(
-                (perm) => perm.type === 1 && perm.allow.has('ViewChannel') && perm.id !== client.user.id
-            );
-            const nonBotOverwrite = membersOnly.find((perm) => {
-                const m = channel.guild.members.cache.get(perm.id);
-                return m && !m.user.bot;
-            });
-            if (nonBotOverwrite) ownerId = nonBotOverwrite.id;
-        }
-
-        await sendTicketWelcome(channel, ownerId);
-    }, 1200);
-
-    pendingWelcomeChannels.set(channel.id, fallbackTimeout);
-});
+function buildServicePanel() {
+    const embed = new EmbedBuilder()
+        .setColor(CONFIG.THEME.PRIMARY)
+        .setTitle('✦ مركز خدمات متجر النظيم')
+        .setDescription('مرحباً بك في مركز خدمات المتجر. اختر الخدمة المناسبة من الخيارات بالأسفل، وسيتم إنشاء تذكرة خاصة لمتابعة طلبك.')
+        .addFields(
+            { name: '🛒 شراء رتبة', value: 'استعراض الرتب والتصاريح والأسعار والهدايا المتاحة، ثم إكمال طلب الشراء مع فريق المبيعات.', inline: false },
+            { name: '⚠️ طلب تعويض', value: 'تقديم طلب تعويض مع شرح المشكلة وإرفاق رابط الدليل أو الإثبات.', inline: false },
+            { name: 'ملاحظات مهمة', value: '• افتح تذكرة واحدة فقط لكل طلب.\n• جهّز تفاصيل طلبك قبل البدء.\n• لا تغلق التذكرة قبل انتهاء المتابعة.' }
+        )
+        .setFooter({ text: 'AL-NADHIM FORUM • CUSTOMER SERVICE' });
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('service_open_purchase').setLabel('شراء رتبة').setEmoji('🛒').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('service_open_compensation').setLabel('طلب تعويض').setEmoji('⚠️').setStyle(ButtonStyle.Secondary)
+    );
+    return { embeds: [embed], components: [row] };
+}
 
 client.once('ready', async () => {
     console.log(`Logged in as ${client.user.tag} (PID: ${process.pid})`);
@@ -1140,22 +1168,6 @@ client.on('messageCreate', async (message) => {
         rememberTransferCommand(message);
     }
 
-    if (
-        message.author.bot &&
-        message.author.id !== client.user.id &&
-        isPurchaseTicketChannel(message.channel) &&
-        pendingWelcomeChannels.has(message.channel.id)
-    ) {
-        const mentionMatch = message.content.match(/<@!?(\d+)>/);
-        if (mentionMatch) {
-            const mentionedId = mentionMatch[1];
-            const mentionedMember = await message.guild.members.fetch(mentionedId).catch(() => null);
-            if (mentionedMember && !mentionedMember.user.bot) {
-                await sendTicketWelcome(message.channel, mentionedId);
-                return;
-            }
-        }
-    }
 
     if (message.channel.id === CONFIG.TRANSFER_CHANNEL_ID && isProBotMessage(message)) {
         await handleProBotMessage(message);
@@ -1184,32 +1196,8 @@ client.on('messageCreate', async (message) => {
     }
 
     if (command === 'تذكرة_شراء') {
-        const existing = message.guild.channels.cache.find((channel) =>
-            channel.type === ChannelType.GuildText && channel.topic === `purchase-ticket:${message.author.id}`
-        );
-        if (existing) return message.reply({ content: `لديك تذكرة شراء مفتوحة بالفعل: ${existing}` });
-        const category = await message.guild.channels.fetch(CONFIG.PURCHASE_TICKET_CATEGORY_ID).catch(() => null);
-        if (!category || category.type !== ChannelType.GuildCategory) {
-            return message.reply({ content: 'تعذر العثور على كاتجوري التذاكر. تحقق من معرّف الكاتجوري وصلاحيات البوت.' });
-        }
-        const safeName = (message.author.username || 'member').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 12) || 'member';
-        const ticket = await message.guild.channels.create({
-            name: `تذكرة-الشراء-${safeName}`,
-            type: ChannelType.GuildText,
-            parent: category.id,
-            topic: `purchase-ticket:${message.author.id}`,
-            permissionOverwrites: [
-                { id: message.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-                { id: message.author.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles] },
-                { id: CONFIG.SALES_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-                { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ManageMessages] }
-            ]
-        });
-        ticketOwners.set(ticket.id, message.author.id);
-        await ticket.send({ content: `<@${message.author.id}> <@&${CONFIG.SALES_ROLE_ID}>`, embeds: [new EmbedBuilder().setColor(CONFIG.THEME.PRIMARY).setTitle('مرحباً بك في تذاكر شراء النظيم').setDescription('اختر المنتج من القائمة بالأسفل، وسيقوم فريق المبيعات بمتابعة طلبك.').setFooter({ text: 'AL-NADHIM • PURCHASE SUPPORT' })] });
-        await ticket.send({ embeds: [buildMainStoreEmbed(message.guild, message.author.id)], components: [buildCategoryButtons(message.author.id)] });
-        startInactivityTimer(ticket.id, message.author.id);
-        return message.reply({ content: `تم فتح تذكرة الشراء بنجاح: ${ticket}` });
+        await message.channel.send(buildServicePanel());
+        return message.reply({ content: 'تم نشر لوحة خدمات المتجر بنجاح.' });
     }
 
     if (command === 'شراء' || command === 'تحويل') {
@@ -1226,7 +1214,7 @@ client.on('messageCreate', async (message) => {
 
         await message.reply({
             embeds: [buildMainStoreEmbed(message.guild, message.author.id)],
-            components: [buildCategoryButtons(message.author.id)]
+            components: [buildCategoryButtons(message.author.id), buildTicketCloseRow()]
         });
     }
 
@@ -1516,11 +1504,38 @@ client.on('interactionCreate', async (interaction) => {
     }
     if (!interaction.guild) return;
     try {
+        if (interaction.isModalSubmit() && interaction.customId === 'compensation_request_modal') {
+            const reason = interaction.fields.getTextInputValue('comp_reason').trim();
+            const proof = interaction.fields.getTextInputValue('comp_proof').trim();
+            const result = await createServiceTicket(interaction.guild, interaction.user, 'compensation', { reason, proof });
+            return interaction.reply({ content: result.alreadyOpen ? `لديك تذكرة تعويض مفتوحة بالفعل: ${result.channel}` : `تم إنشاء طلب التعويض بنجاح: ${result.channel}`, ephemeral: true });
+        }
 
         if (interaction.isButton()) {
             const parts = interaction.customId.split('_');
             const action = parts[0];
             const authorId = parts[parts.length - 1];
+
+            if (interaction.customId === 'service_open_purchase') {
+                const result = await createServiceTicket(interaction.guild, interaction.user, 'purchase');
+                return interaction.reply({ content: result.alreadyOpen ? `لديك تذكرة مفتوحة بالفعل: ${result.channel}` : `تم فتح تذكرة الشراء: ${result.channel}`, ephemeral: true });
+            }
+            if (interaction.customId === 'service_open_compensation') {
+                const modal = new ModalBuilder().setCustomId('compensation_request_modal').setTitle('تقديم طلب تعويض');
+                const reason = new TextInputBuilder().setCustomId('comp_reason').setLabel('اشرح سبب طلب التعويض').setStyle(TextInputStyle.Paragraph).setMinLength(10).setMaxLength(1000).setRequired(true).setPlaceholder('اكتب تفاصيل المشكلة بوضوح...');
+                const proof = new TextInputBuilder().setCustomId('comp_proof').setLabel('رابط الدليل أو الإثبات (اختياري)').setStyle(TextInputStyle.Short).setMaxLength(500).setRequired(false).setPlaceholder('ضع رابط صورة أو فيديو إن وجد');
+                modal.addComponents(new ActionRowBuilder().addComponents(reason), new ActionRowBuilder().addComponents(proof));
+                return interaction.showModal(modal);
+            }
+            if (interaction.customId === 'ticket_close') {
+                const ownerId = interaction.channel.topic?.split(':')[1];
+                if (interaction.user.id !== ownerId && !isSalesStaff(interaction.member) && !isStoreAdmin(interaction.member)) {
+                    return interaction.reply({ content: 'لا تملك صلاحية إغلاق هذه التذكرة.', ephemeral: true });
+                }
+                await interaction.reply({ content: 'سيتم إغلاق التذكرة خلال 5 ثوانٍ.' });
+                setTimeout(() => interaction.channel.delete('Ticket closed by authorized user').catch(console.error), 5000);
+                return;
+            }
 
             if (authorId !== 'any' && interaction.user.id !== authorId) {
                 return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التذكرة فقط.', ephemeral: true });
@@ -1543,7 +1558,7 @@ client.on('interactionCreate', async (interaction) => {
                 await interaction.update({
                     content: null,
                     embeds: [buildMainStoreEmbed(interaction.guild, interaction.user.id)],
-                    components: [buildCategoryButtons(interaction.user.id)]
+                    components: [buildCategoryButtons(interaction.user.id), buildTicketCloseRow()]
                 });
                 ticketOwners.set(interaction.channel.id, interaction.user.id);
                 startInactivityTimer(interaction.channel.id, interaction.user.id);
@@ -1557,17 +1572,15 @@ client.on('interactionCreate', async (interaction) => {
                 const placeholderText = category === 'ranks' ? 'اختر الرتبة...' : 'اختر التصريح...';
 
                 const listEmbed = new EmbedBuilder()
-                    .setColor(CONFIG.THEME.SECONDARY)
-                    .setTitle(sectionTitle)
-                    .setDescription(
-                        selectedList
-                            .map((item, idx) => {
-                                const taxed = getAmountWithTax(item.amount).toLocaleString();
-                                const extra = item.perkSummary ? `\n${item.perkSummary}` : '';
-                                return `**${idx + 1}. ${item.label}** — \`${item.priceText}\` (بالضريبة: \`${taxed}\`)${extra}`;
-                            })
-                            .join('\n\n')
-                    );
+                    .setColor(CONFIG.THEME.PRIMARY)
+                    .setTitle(category === 'ranks' ? '👑 الرتب والبكجات المتاحة' : '🎟️ التصاريح المتاحة')
+                    .setDescription('اختر منتجاً من القائمة. ستظهر لك صفحة مراجعة تتضمن السعر والهدايا قبل تأكيد الطلب.\n\n' +
+                        selectedList.map((item, idx) => {
+                            const taxed = getAmountWithTax(item.amount).toLocaleString('en-US');
+                            const extra = item.perkSummary ? `\n   🎁 ${item.perkSummary}` : '';
+                            return `**${String(idx + 1).padStart(2, '0')} | ${item.label}**\nالسعر: **${item.priceText}**  ·  بعد الضريبة: **${taxed}**${extra}`;
+                        }).join('\n\n'))
+                    .setFooter({ text: 'اختر من القائمة بالأسفل للمتابعة' });
 
                 const selectMenu = new StringSelectMenuBuilder()
                     .setCustomId(`select_${category}_${interaction.user.id}`)
@@ -1591,7 +1604,7 @@ client.on('interactionCreate', async (interaction) => {
                 await interaction.update({
                     content: null,
                     embeds: [listEmbed],
-                    components: [menuRow, navRow]
+                    components: [menuRow, navRow, buildTicketCloseRow()]
                 });
                 ticketOwners.set(interaction.channel.id, interaction.user.id);
                 startInactivityTimer(interaction.channel.id, interaction.user.id);
@@ -1719,7 +1732,7 @@ client.on('interactionCreate', async (interaction) => {
             const prefix = parts[0];
             const authorId = parts[parts.length - 1];
 
-            if (interaction.user.id !== authorId) {
+            if (authorId !== 'any' && interaction.user.id !== authorId) {
                 return interaction.reply({ content: 'هذه القائمة خاصة بصاحب التذكرة فقط.', ephemeral: true });
             }
 
