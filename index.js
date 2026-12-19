@@ -31,6 +31,8 @@ const CONFIG = {
     TOKEN: process.env.TOKEN.trim(),
     PREFIX: '-',
     BOT_OWNER_ID: '391638472022163456',
+    SALES_ROLE_ID: '1583652741413343242',
+    PURCHASE_TICKET_CATEGORY_ID: '1543079405998313573',
     RECIPIENT_ID: '391638472022163456',
     TRANSFER_CHANNEL_ID: '1581288518465097850',
     PURCHASE_LOG_CHANNEL_ID: '1553848524205072474',
@@ -154,6 +156,7 @@ const HISTORY_FILE = path.join(__dirname, 'purchase-history.json');
 const PROCESSED_FILE = path.join(__dirname, 'processed-transfers.json');
 const CATALOG_FILE = path.join(__dirname, 'store-catalog.json');
 const SETTINGS_FILE = path.join(__dirname, 'store-settings.json');
+const RATINGS_FILE = path.join(__dirname, 'purchase-ratings.json');
 
 const ALL_ITEMS = [...ITEMS.ranks, ...ITEMS.permits];
 
@@ -230,6 +233,7 @@ function saveProcessedTransfers() {
 
 const pendingPurchases = loadPurchases();
 const purchaseHistory = loadPurchaseHistory();
+const purchaseRatings = readJsonFile(RATINGS_FILE, []);
 const pendingConfirmations = new Map();
 const ticketOwners = new Map();
 const ticketTimers = new Map();
@@ -238,10 +242,15 @@ const draftPermitSelections = new Map();
 const processedTransferMessages = new Set(loadProcessedTransfers());
 const recentTransferCommands = new Map();
 const fulfillmentLocks = new Set();
+const pendingPurchaseOrderIds = new Map();
 let isScanningTransfers = false;
 
 function createOrderId() {
     return `NZ-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+function isSalesStaff(member) {
+    return Boolean(member?.roles?.cache?.has(CONFIG.SALES_ROLE_ID));
 }
 
 function isStoreAdmin(member) {
@@ -453,6 +462,21 @@ function clearTicketTimer(channelId) {
     }
 }
 
+function buildPurchaseRatingMessage(orderId) {
+    const embed = new EmbedBuilder()
+        .setColor(CONFIG.THEME.PRIMARY)
+        .setTitle('تقييم تجربة الشراء')
+        .setDescription(`نشكرك على ثقتك بمتجر النظيم. كيف تقيّم تجربتك؟\nرقم الطلب: \`${orderId || 'غير متوفر'}\``)
+        .setFooter({ text: 'اختر تقييمك من نجمة إلى خمس نجوم' });
+    const row = new ActionRowBuilder().addComponents(
+        ...[1, 2, 3, 4, 5].map((rating) => new ButtonBuilder()
+            .setCustomId(`purchase_rating_${rating}_${orderId || 'na'}`)
+            .setLabel('⭐'.repeat(rating))
+            .setStyle(rating >= 4 ? ButtonStyle.Success : rating === 3 ? ButtonStyle.Secondary : ButtonStyle.Danger))
+    );
+    return { embeds: [embed], components: [row] };
+}
+
 function schedulePostPurchaseClose(channelId, buyerId, delayMs = CONFIG.POST_PURCHASE_CLOSE_MS) {
     clearTicketTimer(channelId);
 
@@ -461,6 +485,7 @@ function schedulePostPurchaseClose(channelId, buyerId, delayMs = CONFIG.POST_PUR
         ticketTimers.delete(channelId);
 
         pendingPurchases.delete(channelId);
+        pendingPurchaseOrderIds.delete(channelId);
         ticketOwners.delete(channelId);
         savePurchases(pendingPurchases);
 
@@ -472,7 +497,7 @@ function schedulePostPurchaseClose(channelId, buyerId, delayMs = CONFIG.POST_PUR
         if (buyerId) {
             const user = await client.users.fetch(buyerId).catch(() => null);
             if (user) {
-                await user.send(CONFIG.POST_PURCHASE_DM).catch(() => {});
+                await user.send(buildPurchaseRatingMessage(pendingPurchaseOrderIds.get(channelId) || 'غير متوفر')).catch(() => {});
             }
         }
 
@@ -841,6 +866,7 @@ async function fulfillPurchase(guild, channelId, purchase, transferredAmountText
             status: completedPurchase.status
         });
 
+        pendingPurchaseOrderIds.set(channelId, purchase.orderId || 'غير متوفر');
         schedulePostPurchaseClose(channelId, purchase.buyerId, CONFIG.POST_PURCHASE_CLOSE_MS);
         return true;
     } catch (err) {
@@ -1146,13 +1172,44 @@ client.on('messageCreate', async (message) => {
     }
 
     if (message.author.bot) return;
-    if (!message.content.startsWith(CONFIG.PREFIX)) return;
-    const args = message.content.slice(CONFIG.PREFIX.length).trim().split(/ +/);
+    if (!/^[.-]/.test(message.content)) return;
+    const args = message.content.slice(1).trim().split(/ +/);
     const command = args.shift().toLowerCase();
 
-    // جميع أوامر البوت النصية مخصصة لمالك البوت فقط.
-    if (message.author.id !== CONFIG.BOT_OWNER_ID) {
+    // أمر التسليم مخصص حصرياً لرتبة المبيعات.
+    if (command === 'تسليم') {
+        if (!isSalesStaff(message.member)) return message.reply({ content: 'هذا الأمر مخصص لرتبة مسؤولي المبيعات فقط.' });
+    } else if (message.author.id !== CONFIG.BOT_OWNER_ID) {
         return message.reply({ content: 'هذا الأمر مخصص فقط لمالك البوت.' });
+    }
+
+    if (command === 'تذكرة_شراء') {
+        const existing = message.guild.channels.cache.find((channel) =>
+            channel.type === ChannelType.GuildText && channel.topic === `purchase-ticket:${message.author.id}`
+        );
+        if (existing) return message.reply({ content: `لديك تذكرة شراء مفتوحة بالفعل: ${existing}` });
+        const category = await message.guild.channels.fetch(CONFIG.PURCHASE_TICKET_CATEGORY_ID).catch(() => null);
+        if (!category || category.type !== ChannelType.GuildCategory) {
+            return message.reply({ content: 'تعذر العثور على كاتجوري التذاكر. تحقق من معرّف الكاتجوري وصلاحيات البوت.' });
+        }
+        const safeName = (message.author.username || 'member').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 12) || 'member';
+        const ticket = await message.guild.channels.create({
+            name: `تذكرة-الشراء-${safeName}`,
+            type: ChannelType.GuildText,
+            parent: category.id,
+            topic: `purchase-ticket:${message.author.id}`,
+            permissionOverwrites: [
+                { id: message.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+                { id: message.author.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles] },
+                { id: CONFIG.SALES_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
+                { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ManageMessages] }
+            ]
+        });
+        ticketOwners.set(ticket.id, message.author.id);
+        await ticket.send({ content: `<@${message.author.id}> <@&${CONFIG.SALES_ROLE_ID}>`, embeds: [new EmbedBuilder().setColor(CONFIG.THEME.PRIMARY).setTitle('مرحباً بك في تذاكر شراء النظيم').setDescription('اختر المنتج من القائمة بالأسفل، وسيقوم فريق المبيعات بمتابعة طلبك.').setFooter({ text: 'AL-NADHIM • PURCHASE SUPPORT' })] });
+        await ticket.send({ embeds: [buildMainStoreEmbed(message.guild, message.author.id)], components: [buildCategoryButtons(message.author.id)] });
+        startInactivityTimer(ticket.id, message.author.id);
+        return message.reply({ content: `تم فتح تذكرة الشراء بنجاح: ${ticket}` });
     }
 
     if (command === 'شراء' || command === 'تحويل') {
@@ -1267,9 +1324,6 @@ client.on('messageCreate', async (message) => {
     }
 
     if (command === 'تسليم') {
-        if (!isStoreAdmin(message.member)) {
-            return message.reply({ content: 'هذا الأمر مخصص للإدارة فقط.' });
-        }
 
         const targetChannelId = args[0] || message.channel.id;
         const purchase = pendingPurchases.get(targetChannelId);
@@ -1401,8 +1455,8 @@ client.on('messageCreate', async (message) => {
             .setTitle('دليل أوامر متجر النظيم')
             .setDescription('نظام إدارة وشراء موحّد. استخدم الأمر كما هو موضح، والأوامر الإدارية لا تعمل إلا مع الصلاحية المعتمدة.')
             .addFields(
-                { name: '🛒 أوامر الأعضاء', value: '`-شراء` — فتح واجهة المتجر واختيار المنتج.\n`-طلب` — عرض تفاصيل الطلب الحالي وحالة الدفع.\n`-إلغاء` — إلغاء طلب غير مدفوع.\n`-مشترياتي` — عرض آخر 10 مشتريات مسجلة.\n`-اوامر` — عرض هذا الدليل.', inline: false },
-                { name: '🧾 متابعة الطلبات • الإدارة', value: '`-فحص` — مراجعة الطلبات المفتوحة وحالاتها.\n`-تسليم [ID التذكرة]` — تنفيذ تسليم يدوي بعد التحقق.\n`-إعادة_تسليم [ID التذكرة]` — إعادة محاولة منح الرتب التي فشل تسليمها.\n`-احصائيات` — ملخص المبيعات والمشترين والعمليات.', inline: false },
+                { name: '🛒 أوامر الأعضاء', value: '`.تذكرة_شراء` — فتح تذكرة شراء (للمالك فقط).\n`-شراء` — فتح واجهة المتجر واختيار المنتج.\n`-طلب` — عرض تفاصيل الطلب الحالي وحالة الدفع.\n`-إلغاء` — إلغاء طلب غير مدفوع.\n`-مشترياتي` — عرض آخر 10 مشتريات مسجلة.\n`-اوامر` — عرض هذا الدليل.', inline: false },
+                { name: '🧾 متابعة الطلبات • الإدارة', value: '`-فحص` — مراجعة الطلبات المفتوحة وحالاتها.\n`-تسليم [ID التذكرة]` — تنفيذ تسليم يدوي (لرتبة المبيعات فقط).\n`-إعادة_تسليم [ID التذكرة]` — إعادة محاولة منح الرتب التي فشل تسليمها.\n`-احصائيات` — ملخص المبيعات والمشترين والعمليات.', inline: false },
                 { name: '⚙️ إدارة المتجر • الإدارة', value: '`-المنتجات` — عرض المنتجات والأسعار الحالية ومعرّفاتها.\n`-تعديل_سعر [معرّف المنتج] [السعر الصافي]` — تحديث سعر منتج وحفظه.\n`-حالة_المتجر` — معرفة حالة استقبال الطلبات.\n`-حالة_المتجر تشغيل` — فتح استقبال الطلبات.\n`-حالة_المتجر إيقاف` — إيقاف الشراء مؤقتاً مع إبقاء الطلبات القائمة.', inline: false },
                 { name: '📌 أمثلة الاستخدام', value: '```text\n-تعديل_سعر rank_malik 130000000\n-تعديل_سعر perm_wraps 15000000\n-حالة_المتجر إيقاف\n-حالة_المتجر تشغيل\n-تسليم 123456789012345678\n```', inline: false },
                 { name: 'ملاحظات مهمة', value: 'السعر في أمر التعديل هو المبلغ الصافي قبل ضريبة برو بوت. يحسب النظام مبلغ التحويل المطلوب تلقائياً. لا تغيّر معرّفات المنتجات أو الرتب من ملفات البيانات يدوياً.', inline: false }
@@ -1449,9 +1503,20 @@ client.on('messageCreate', async (message) => {
 });
 
 client.on('interactionCreate', async (interaction) => {
+    if (interaction.isButton() && interaction.customId.startsWith('purchase_rating_')) {
+        const parts = interaction.customId.split('_');
+        const rating = Number(parts[3]);
+        const orderId = parts.slice(4).join('_');
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) return interaction.reply({ content: 'تعذر تسجيل التقييم.', ephemeral: true });
+        const duplicate = purchaseRatings.find((entry) => entry.orderId === orderId && entry.userId === interaction.user.id);
+        if (duplicate) return interaction.reply({ content: 'سبق أن قيّمت عملية الشراء هذه، شكراً لك.', ephemeral: true });
+        purchaseRatings.push({ orderId, userId: interaction.user.id, rating, createdAt: Date.now() });
+        writeJsonFile(RATINGS_FILE, purchaseRatings);
+        return interaction.update({ content: `شكراً لك! تم تسجيل تقييمك: ${'⭐'.repeat(rating)}`, embeds: [], components: [] });
+    }
     if (!interaction.guild) return;
-
     try {
+
         if (interaction.isButton()) {
             const parts = interaction.customId.split('_');
             const action = parts[0];
