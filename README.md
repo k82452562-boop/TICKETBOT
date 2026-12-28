@@ -6,8 +6,9 @@
 1. ارفع محتويات هذا المجلد إلى GitHub.
 2. اربط المستودع بـ Railway.
 3. أضف متغير البيئة `TOKEN` في Variables.
-4. Start Command: `npm start`.
-5. استخدم Node.js 20 أو أحدث.
+4. ملف `nixpacks.toml` يطلب من Railway تثبيت Python 3 وFFmpeg لحل خطأ `env: 'python3': No such file or directory`.
+5. Start Command: `npm start`.
+6. استخدم Node.js 20 أو أحدث.
 
 ## إعداد Discord
 - فعّل Message Content Intent من Developer Portal.
