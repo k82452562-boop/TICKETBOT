@@ -127,24 +127,74 @@ async function getChannelVideos(url) {
 }
 function launchStream(st, item, seek=0) {
   stopProcesses(st);
-  st.current=item; st.offset=Math.max(0,seek); st.startedAt=Date.now(); st.paused=false;
-  const ytArgs = ['--no-warnings','--no-playlist','-f','bestaudio/best','-o','-',
-    '--download-sections', `*${Math.floor(seek)}-`, item.url];
-  const yt = ytdl.exec(item.url, ytArgs, {stdio:['ignore','pipe','pipe']});
-  const filters = [];
-  if (st.speed !== 1) filters.push(`atempo=${st.speed}`);
-  const ffArgs = ['-hide_banner','-loglevel','error','-i','pipe:0'];
-  if (filters.length) ffArgs.push('-af',filters.join(','));
-  ffArgs.push('-f','s16le','-ar','48000','-ac','2','pipe:1');
-  const ff = spawn(ffmpegPath,ffArgs,{stdio:['pipe','pipe','pipe']});
-  st.childYt=yt; st.childFfmpeg=ff;
+  st.current=item;
+  st.offset=Math.max(0,seek);
+  st.startedAt=Date.now();
+  st.paused=false;
+
+  // youtube-dl-exec expects yt-dlp flags as an object, not an argv array.
+  const flags = {
+    noWarnings: true,
+    noProgress: true,
+    noPlaylist: true,
+    format: 'bestaudio/best',
+    output: '-',
+    ...(seek > 0 ? { downloadSections: `*${Math.floor(seek)}-` } : {})
+  };
+  const yt = ytdl.exec(item.url, flags, {
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  const ffArgs = [
+    '-hide_banner', '-loglevel', 'error',
+    '-i', 'pipe:0'
+  ];
+  if (st.speed !== 1) ffArgs.push('-af', `atempo=${st.speed}`);
+  ffArgs.push('-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1');
+
+  const ff = spawn(ffmpegPath, ffArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+  st.childYt=yt;
+  st.childFfmpeg=ff;
+
   yt.stdout.pipe(ff.stdin);
-  const resource=createAudioResource(ff.stdout,{inputType:StreamType.Raw,inlineVolume:true});
+  const resource = createAudioResource(ff.stdout, {
+    inputType: StreamType.Raw,
+    inlineVolume: true
+  });
   resource.volume.setVolume(st.volume);
   st.player.play(resource);
-  yt.on('error',e=>console.error('yt-dlp:',e.message));
-  ff.on('error',e=>console.error('ffmpeg:',e.message));
-  ff.stderr.on('data',d=>console.error('ffmpeg:',d.toString().slice(0,500)));
+
+  let ytError = '';
+  let ffError = '';
+  yt.stderr.on('data', data => {
+    ytError += data.toString();
+    if (ytError.length > 5000) ytError = ytError.slice(-5000);
+  });
+  ff.stderr.on('data', data => {
+    ffError += data.toString();
+    if (ffError.length > 5000) ffError = ffError.slice(-5000);
+  });
+
+  yt.on('error', error => {
+    console.error('yt-dlp spawn error:', error);
+    st.textChannel?.send(`تعذر تشغيل YouTube: ${clean(error.message)}`).catch(()=>{});
+  });
+  yt.on('close', code => {
+    if (code && st.current?.url === item.url) {
+      console.error('yt-dlp exited:', code, ytError);
+      st.textChannel?.send(`فشل استخراج صوت المقطع (yt-dlp، رمز ${code}).\n${clean(ytError || 'لا توجد تفاصيل من yt-dlp.')}`).catch(()=>{});
+    }
+  });
+  ff.on('error', error => {
+    console.error('ffmpeg spawn error:', error);
+    st.textChannel?.send(`تعذر تشغيل FFmpeg: ${clean(error.message)}`).catch(()=>{});
+  });
+  ff.on('close', code => {
+    if (code && st.current?.url === item.url) {
+      console.error('ffmpeg exited:', code, ffError);
+      if (ffError) st.textChannel?.send(`تعذر تحويل الصوت (FFmpeg، رمز ${code}).\n${clean(ffError)}`).catch(()=>{});
+    }
+  });
   updatePanel(st);
 }
 async function playNext(guildId) {
@@ -156,7 +206,7 @@ async function playNext(guildId) {
     st.current=null; stopProcesses(st); await updatePanel(st); return;
   }
   try { launchStream(st,next,0); } catch(e) {
-    console.error(e); await st.textChannel?.send('تعذر تشغيل المقطع. قد يكون الرابط غير مدعوم.').catch(()=>{});
+    console.error(e); await st.textChannel?.send(`تعذر تشغيل المقطع: ${clean(e.message || String(e))}`).catch(()=>{});
     playNext(guildId);
   }
 }
