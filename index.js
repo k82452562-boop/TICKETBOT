@@ -218,7 +218,7 @@ async function ensureVoice(message, st) {
   }
   if (!st.connection) {
     st.connection=joinVoiceChannel({channelId:vc.id,guildId:message.guild.id,
-      adapterCreator:message.guild.voiceAdapterCreator,selfDeaf:fales});
+      adapterCreator:message.guild.voiceAdapterCreator,selfDeaf:false});
     st.connection.subscribe(st.player);
   }
   st.textChannel=message.channel;
