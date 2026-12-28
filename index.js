@@ -316,6 +316,6 @@ client.on('interactionCreate',async interaction=>{
   if(resource?.volume) resource.volume.setVolume(st.volume);
   await updatePanel(st);
 });
-client.on('ready',()=>{console.log(`Music bot ready: ${client.user.tag}`);client.user.setActivity('الموسيقى الخاصة',{type:ActivityType.Listening});});
+client.on('ready',()=>{console.log(`Music bot ready: ${client.user.tag}`);client.user.setActivity('بوت اغاني ريان العم',{type:ActivityType.Listening});});
 client.on('error',console.error);
 client.login(process.env.TOKEN);
